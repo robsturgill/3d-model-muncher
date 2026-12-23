@@ -101,4 +101,104 @@ describe('collection pictures', () => {
     await request(app).post('/api/restore-munchie-files').send({ backupData: backup });
     expect(await picture((await get())[0].images[0])).toEqual(png('kept'));
   });
+
+  describe('moving the ones already inline', () => {
+    const legacy = () => JSON.stringify([
+      { id: 'col-1', name: 'Old', modelIds: ['a'], images: [dataUrl('first'), dataUrl('second')] },
+      { id: 'col-2', name: 'Other', description: 'keep me', modelIds: [], tags: ['x'], images: [dataUrl('third')] },
+    ]);
+    const onDisk = () => fs.readFileSync(collectionsFile, 'utf8');
+    const filesIn = (dir: string) => (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : []);
+    const svg = 'data:image/svg+xml;base64,PHN2Zy8+';
+    const migrate = async () => {
+      await reindex();
+      await request(app).get('/api/models?pageSize=0');
+    };
+
+    it('are still sent as they are until the move has happened, and reading writes nothing', async () => {
+      fs.writeFileSync(collectionsFile, legacy());
+      const body = await get();
+      expect(body[0].images[0]).toBe(dataUrl('first'));
+      expect(body[1].images[0]).toBe(dataUrl('third'));
+      expect(onDisk()).toBe(legacy());
+      expect(filesIn(collectionsDir)).toEqual(['collections.json']);
+    });
+
+    it('leave no data URL in the list once moved, and every picture is intact', async () => {
+      fs.writeFileSync(collectionsFile, legacy());
+      await migrate();
+      const list = await get();
+      expect(JSON.stringify(list)).not.toContain('data:');
+      expect(await picture(list[0].images[0])).toEqual(png('first'));
+      expect(await picture(list[0].images[1])).toEqual(png('second'));
+      expect(await picture(list[1].images[0])).toEqual(png('third'));
+      // nothing but the pictures changed
+      expect(list[1]).toMatchObject({ id: 'col-2', name: 'Other', description: 'keep me', tags: ['x'] });
+      expect(list[0].modelIds).toEqual(['a']);
+      // the previous contents are kept
+      expect(fs.readFileSync(`${collectionsFile}.pre-upgrade`, 'utf8')).toBe(legacy());
+      expect(fs.readFileSync(`${collectionsFile}.bak`, 'utf8')).toBe(legacy());
+    });
+
+    it('are moved only once: moving again changes no file', async () => {
+      fs.writeFileSync(collectionsFile, legacy());
+      await migrate();
+      const stored = onDisk();
+      const collectionFiles = filesIn(collectionsDir);
+      const media = filesIn(path.join(tmp.root, '.munchie_media'));
+      expect(media).toHaveLength(3);
+
+      // A different models folder starts the upgrade check again
+      const again = createTempModelsDir();
+      try {
+        fs.cpSync(path.join(tmp.root, '.munchie_media'), path.join(again.root, '.munchie_media'), { recursive: true });
+        fs.writeFileSync(path.join(again.root, 'a.stl'), 'solid a');
+        writeJson(path.join(again.root, 'a-stl-munchie.json'), { id: 'a', name: 'a', tags: [] });
+        setServerModelDir(again.root);
+        await migrate();
+        expect(onDisk()).toBe(stored);
+        expect(filesIn(collectionsDir)).toEqual(collectionFiles);
+        expect(filesIn(path.join(again.root, '.munchie_media'))).toEqual(media);
+      } finally {
+        again.cleanup();
+        setServerModelDir(tmp.root);
+      }
+    });
+
+    it('stay whole when they are not intact images', async () => {
+      const damaged = 'data:image/png;base64,iVBORw0KGgo=@@@@';
+      const original = JSON.stringify([{ id: 'col-1', name: 'Old', modelIds: ['a'], images: [damaged, svg] }]);
+      fs.writeFileSync(collectionsFile, original);
+      await migrate();
+      expect(onDisk()).toBe(original);
+      expect((await get())[0].images).toEqual([damaged, svg]);
+      expect(filesIn(path.join(tmp.root, '.munchie_media'))).toEqual([]);
+      expect(fs.existsSync(`${collectionsFile}.pre-upgrade`)).toBe(false);
+    });
+
+    it('stay whole when the media folder cannot be written', async () => {
+      fs.writeFileSync(path.join(tmp.root, '.munchie_media'), 'a file where the folder should be');
+      fs.writeFileSync(collectionsFile, legacy());
+      await migrate();
+      expect(onDisk()).toBe(legacy());
+      const list = await get();
+      expect(list[0].images).toEqual([dataUrl('first'), dataUrl('second')]);
+      expect(list[1].images).toEqual([dataUrl('third')]);
+      expect(fs.existsSync(`${collectionsFile}.pre-upgrade`)).toBe(false);
+    });
+
+    it('move the ones that can be stored and leave the others in the same collection', async () => {
+      fs.writeFileSync(collectionsFile, JSON.stringify([{ id: 'col-1', name: 'Mixed', modelIds: ['a'], images: [dataUrl('ok'), svg] }]));
+      await migrate();
+      const [url, rest] = (await get())[0].images;
+      expect(await picture(url)).toEqual(png('ok'));
+      expect(rest).toBe(svg);
+    });
+
+    it('saved with a picture that cannot be stored keep it inline instead of dropping it', async () => {
+      const res = await request(app).post('/api/collections').send({ name: 'Set', images: [svg] });
+      expect(res.body.collection.images).toEqual([svg]);
+      expect(storedImages()).toEqual([svg]);
+    });
+  });
 });
