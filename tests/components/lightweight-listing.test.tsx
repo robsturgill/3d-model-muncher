@@ -48,6 +48,17 @@ describe('details drawer opened from the lightweight listing', () => {
     expect(await screen.findByText('new.gcode')).toBeInTheDocument();
   });
 
+  it('leaves no loading cover behind when closed while still loading', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: any) => (String(input).startsWith('/api/load-model')
+      ? new Promise(() => {})
+      : json({ success: true, collections: [] }))));
+    const view = render(drawer(listed));
+    expect(await screen.findByText('Loading model details...')).toBeInTheDocument();
+    view.rerender(<ModelDetailsDrawer model={listed as any} isOpen={false} onClose={vi.fn()} onModelUpdate={vi.fn()} categories={[]} />);
+    view.rerender(drawer({ ...listed, id: 'other', parsedImages: [] }));
+    expect(screen.queryByText('Loading model details...')).not.toBeInTheDocument();
+  });
+
   it('opens a related model through the API, with its picture addresses', async () => {
     const full = { ...listed, parsedImages: [], related_files: ['m2.stl'] };
     const onDisk = { id: 'm2', name: 'Two', imageVersion: 2, parsedImages: ['abc.png'] };

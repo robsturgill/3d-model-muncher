@@ -791,6 +791,18 @@ function AppContent() {
     }
   };
 
+  // "Refresh" in the menu: have the server look at the disk first, so changes
+  // made outside the app show up
+  const refreshFromDisk = async () => {
+    setIsRefreshing(true);
+    try {
+      await fetch('/api/rebuild-index', { method: 'POST' });
+    } catch (error) {
+      console.warn('Failed to re-read the library:', error);
+    }
+    await handleRefreshModels();
+  };
+
   const handleCategoriesUpdate = (updatedCategories: Category[]) => {
     setCategories(updatedCategories);
     
@@ -1168,7 +1180,7 @@ function AppContent() {
                     <Upload className="h-4 w-4 mr-2" /> Upload Files
                   </DropdownMenuItem>
                   <Separator className="mt-2 mb-2" />
-                  <DropdownMenuItem onClick={() => { handleRefreshModels(); }} disabled={isRefreshing}>
+                  <DropdownMenuItem onClick={() => { void refreshFromDisk(); }} disabled={isRefreshing}>
                     <RefreshCw className={`h-4 w-4 mr-2 ${isRefreshing ? 'animate-spin' : ''}`} /> Refresh
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={openCollectionsList}>

@@ -230,6 +230,12 @@ describe('App with a server-paged library', () => {
     expect(await screen.findByText('2 items')).toBeInTheDocument();
   });
 
+  it('has the server re-read the disk when Refresh is chosen', async () => {
+    await start();
+    fireEvent.click(screen.getByText('Refresh'));
+    await waitFor(() => expect(requests.map(u => u.pathname)).toContain('/api/rebuild-index'));
+  });
+
   it('loads the whole library only for Settings', async () => {
     await start();
     const unpaged = () => modelRequests().filter(u => u.searchParams.get('pageSize') === '0');

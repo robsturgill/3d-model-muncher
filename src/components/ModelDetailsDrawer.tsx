@@ -127,7 +127,7 @@ export function ModelDetailsDrawer({
         if (!stale) setIsLoadingFullModel(false);
       }
     })();
-    return () => { stale = true; };
+    return () => { stale = true; setIsLoadingFullModel(false); };
     // Re-run for a new object, not just a new id: after an update (G-code upload,
     // re-analyze) the earlier full copy is out of date
   }, [isOpen, modelProp]);
@@ -2004,7 +2004,7 @@ export function ModelDetailsDrawer({
         setInlineCombined(null);
       } else {
         // Save failed (network/server error). Keep editedModel so user can retry.
-        // Optionally display error (saveModelToFile already logs).
+        toast.error((result as any)?.error || 'Failed to save model');
         return;
       }
       } finally {
@@ -2245,7 +2245,7 @@ export function ModelDetailsDrawer({
         }}
       >
         {/* Loading overlay while fetching full model data */}
-        {isLoadingFullModel && (
+        {isLoadingFullModel && fullModel?.id !== modelProp?.id && (
           <div className="absolute inset-0 flex items-center justify-center bg-background/80 z-20">
             <div className="flex flex-col items-center gap-2 text-muted-foreground">
               <RefreshCw className="h-6 w-6 animate-spin" />
