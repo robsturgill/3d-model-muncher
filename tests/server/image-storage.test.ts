@@ -64,6 +64,13 @@ const load = async (id: string) => (await request(app).get(`/api/load-model?id=$
 const list = async () => (await request(app).get('/api/models?pageSize=0')).body as any[];
 const deleteModels = (modelIds: string[]) =>
   request(app).delete('/api/models/delete').send({ modelIds, fileTypes: ['stl', 'json'] });
+const thumbnail = (id: string) =>
+  request(app).get(`/api/model-thumbnail/${encodeURIComponent(id)}`).buffer(true).parse((res: any, done: any) => {
+    const chunks: Buffer[] = [];
+    res.on('data', (c: Buffer) => chunks.push(c));
+    res.on('end', () => done(null, Buffer.concat(chunks)));
+  });
+
 /** Bytes behind each of a saved model's user images, in order. */
 const userImageBytes = (rel: string) =>
   readSidecar(rel).userDefined.images.map((i: any) => mediaBytes(i.file).toString('latin1'));
@@ -281,6 +288,38 @@ describe('invalid image data is never written out or lost', () => {
     await reindex();
     await request(app).post('/api/migrate-images');
     expect(media()).toEqual([mediaName(jpeg, 'jpg')]);
+  });
+});
+
+// --- thumbnail endpoint ------------------------------------------------------
+
+describe('GET /api/model-thumbnail/:id', () => {
+  const images = { parsedImages: [png('P')], userDefined: { images: [{ id: 'u', data: png('U') }] } };
+  const cases: Array<[string, Record<string, unknown>, string]> = [
+    ['v1 parsed', { ...images }, 'P'],
+    ['v1 user', { ...images, userDefined: { ...images.userDefined, thumbnail: 'user:0' } }, 'U'],
+    ['v2 parsed', { imageVersion: 2, parsedImages: ['aaaaaaaaaaaa_parsed_0.png'] }, 'P'],
+    ['v2 user', { imageVersion: 2, parsedImages: ['aaaaaaaaaaaa_parsed_0.png'], userDefined: { thumbnail: 'user:0', images: [{ id: 'u', file: 'aaaaaaaaaaaa_user_0.png' }] } }, 'U'],
+    ['v2 user only', { imageVersion: 2, parsedImages: [], userDefined: { images: [{ id: 'u', file: 'aaaaaaaaaaaa_user_0.png' }] } }, 'U'],
+    ['v2 with an image left inline', { imageVersion: 2, parsedImages: [png('P')] }, 'P'],
+  ];
+
+  it.each(cases)('serves the %s thumbnail', async (_label, sidecar, expected) => {
+    putMedia('aaaaaaaaaaaa_parsed_0.png', pngBytes('P'));
+    putMedia('aaaaaaaaaaaa_user_0.png', pngBytes('U'));
+    seed('a.stl', { id: 'a', ...sidecar });
+    await reindex();
+
+    const res = await thumbnail('a');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toContain('image/png');
+    expect((res.body as Buffer).toString('latin1')).toBe(latin(expected));
+  });
+
+  it('answers 404 when the file is gone', async () => {
+    seed('a.stl', { id: 'a', imageVersion: 2, parsedImages: ['nope.png'] });
+    await reindex();
+    expect((await thumbnail('a')).status).toBe(404);
   });
 });
 

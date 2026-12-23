@@ -3533,6 +3533,7 @@ app.post('/api/restore-munchie-files/upload', upload.single('backupFile'), async
 app.get('/api/model-thumbnail/:id', (req, res) => {
   try {
     const { id } = req.params;
+    ensureModelIndex();
     const jsonPath = modelIndex.getMunchieJsonPath(id);
     if (!jsonPath) return res.status(404).end();
 
@@ -3554,7 +3555,7 @@ app.get('/api/model-thumbnail/:id', (req, res) => {
         const userImages = model.userDefined?.images;
         if (!isNaN(idx) && Array.isArray(userImages) && userImages[idx]) {
           const entry = userImages[idx];
-          thumbData = typeof entry === 'string' ? entry : (entry && entry.data) || '';
+          thumbData = typeof entry === 'string' ? entry : (entry && (entry.data || entry.file)) || '';
         }
       } else if (desc.startsWith('data:')) {
         thumbData = desc;
@@ -3563,6 +3564,10 @@ app.get('/api/model-thumbnail/:id', (req, res) => {
     // Fallback to first parsed image
     if (!thumbData && Array.isArray(model.parsedImages) && model.parsedImages.length > 0) {
       thumbData = model.parsedImages[0];
+    }
+    const firstUserImage = model.userDefined?.images?.[0];
+    if (!thumbData && firstUserImage) {
+      thumbData = typeof firstUserImage === 'string' ? firstUserImage : firstUserImage.data || firstUserImage.file || '';
     }
     // Fallback to legacy fields
     if (!thumbData && model.thumbnail) thumbData = model.thumbnail;
@@ -3579,16 +3584,12 @@ app.get('/api/model-thumbnail/:id', (req, res) => {
       res.send(Buffer.from(match[2], 'base64'));
     } else {
       // v2: filename reference — read from .munchie_media/
-      const mediaDir = imageExtractor.getMediaDir(getAbsoluteModelsPath());
-      const filePath = path.join(mediaDir, thumbData);
-      const resolved = path.resolve(filePath);
-      if (!resolved.startsWith(path.resolve(mediaDir) + path.sep)) return res.status(403).end();
-      if (!fs.existsSync(resolved)) return res.status(404).end();
-      const ext = path.extname(thumbData).slice(1).toLowerCase();
-      const mime = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[ext] || 'application/octet-stream';
-      res.set('Content-Type', mime);
+      const name = mediaStore.toMediaName(thumbData);
+      const mediaDir = mediaStore.getMediaDir(getAbsoluteModelsPath());
+      if (!name || !fs.existsSync(path.join(mediaDir, name))) return res.status(404).end();
       res.set('Cache-Control', 'public, max-age=86400');
-      res.sendFile(resolved);
+      // `root` matters: send() refuses a path that itself contains a dot directory
+      res.sendFile(name, { root: path.resolve(mediaDir) });
     }
   } catch (e) {
     console.error('[model-thumbnail] Error:', e.message);
