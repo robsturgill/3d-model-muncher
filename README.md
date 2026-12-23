@@ -15,8 +15,8 @@ Organize, search, and preview your 3D printing models with an intuitive interfac
 - **Automatic Scanning**: Auto-generate metadata JSON files from 3MF files
 - **Duplicate Detection**: MD5 hash-based duplicate identification
 - **Bulk Editing**: Edit multiple models simultaneously
-- **Backup & Restore**: Protect your metadata with compressed backups and flexible restore options
-- **Image Migration**: Extract inline base64 images to a shared `.munchie_media/` folder — reduces metadata file sizes from ~500KB to ~2KB for faster loading and smaller backups
+- **Backup & Restore**: Protect your metadata, pictures and collections with compressed backups and flexible restore options
+- **Image Migration**: Move inline pictures into a `.munchie_media/` folder for faster loading, with a dry run first, verified writes, a saved copy of your metadata and one-click undo
 - **Configuration Management**: Export/import app settings
 - **AI Features**: Generative suggestions for tags, categories, and descriptions using Google Gemini
 - **Docker Support**: Easy deployment with Docker Compose

@@ -2,7 +2,7 @@
 
 ## Overview
 
-Protect your model metadata (tags, notes, print status, etc.) with automatic backup and restore functionality for all `*-munchie.json` files. Backups now also include your Collections stored in `data/collections.json`.
+Back up and restore your model metadata (tags, notes, print status, etc.): every `*-munchie.json` file, the pictures they use in `.munchie_media/`, and your Collections from `data/collections.json`. The 3MF/STL model files themselves are not included.
 
 ## Quick Start
 
@@ -22,6 +22,17 @@ Protect your model metadata (tags, notes, print status, etc.) with automatic bac
    - **Merge** (default): Combine with existing collections by id (backup wins for conflicts; new items get ids if missing)
    - **Replace**: Overwrite existing `data/collections.json` with the backup version
 
+## What a Restore Does
+
+- Writes the pictures first, then the metadata files, then collections.
+- With **Hash Match**, identical models in different folders each get their own metadata back.
+- Keeps everything it replaces in `data/backups/pre-restore-<date>/`: the old metadata files (`files/`), the old `collections.json`, and pictures no model uses any more (`media/`). The app never deletes these folders.
+- Refuses an incomplete or damaged backup file before changing any metadata.
+- Reports pictures that a restored file refers to but that neither the backup nor your library has.
+- A picture left unused is only moved away if every metadata file can be read. One damaged file stops that step, leaving extra pictures behind (nothing is lost).
+
+Backups made by older versions of the app can still be restored. They contain no `.munchie_media/` pictures.
+
 ## Common Use Cases
 
 - **Regular Protection**: Create weekly backups before major changes
@@ -29,27 +40,57 @@ Protect your model metadata (tags, notes, print status, etc.) with automatic bac
 - **Disaster Recovery**: Use Force Restore to completely rebuild from backup
 - **Conservative Updates**: Use Path Match to only update existing files
 
-## Image Migration
+## Moving Pictures Out of Metadata Files (v1 to v2)
 
-For large libraries, inline base64 images embedded in munchie.json files can make each sidecar ~500KB. The **Migrate Images to Disk** action extracts all images to a shared `.munchie_media/` folder inside your models directory, shrinking sidecars to ~2-5KB.
+Older libraries keep pictures as base64 text inside each `munchie.json`, which can make each file hundreds of KB. Converting moves them into `.munchie_media/` in your models directory and shrinks the files to a few KB.
 
-### Running the Migration
-1. Go to **Settings → Backup**
-2. Click **"Migrate Images"** at the bottom of the page
-3. A summary shows how many files were migrated, already migrated, or errored
+### Before you start
+- Create a backup.
+- Try it on a copy of your library if you can.
+- After converting, `.munchie_media/` is part of your library. If you copy or back up the models folder yourself, include it.
+- Older versions of the app cannot show converted pictures. Undo the conversion before going back to one.
 
-The migration is idempotent — safe to run multiple times. Both formats (inline and extracted) are supported simultaneously during transition. Uploads, scans, regenerates and saves write new images straight to `.munchie_media/`, whether or not you have run the migration.
+### Steps
+1. Go to **Settings → Backup** and click **Check Library**. Nothing is changed. You see how many files will be converted, damaged files, groups of identical models, shared file names and the free space needed.
+2. Click **Convert** and confirm. It runs in the background with a progress bar; the app stays usable.
 
-Image files are named after their content, so models with the same picture share one file. A file is removed only when no model or collection uses it any more. Image data that cannot be decoded is left inside the munchie.json and listed as an error.
+### What happens
+1. Every metadata file and `collections.json` is first saved to `data/backups/pre-migrate-<date>/`. Hard links are used where possible (no extra space); otherwise the files are copied, which needs room in the data folder. In Docker, where `models` and `data` are separate mounts, expect a copy.
+2. Each picture is written, read back and compared byte for byte before its metadata file is replaced.
+3. Damaged metadata files are left exactly as they are and listed. The main page shows them too, since those models cannot be listed. Damaged picture data stays inside its file.
+4. If the run is interrupted (restart, power cut, full disk), check the library again and click **Resume Conversion**.
 
-### Backing Up After Migration
+Running it again is safe. Uploads, scans, regenerates and saves write new pictures straight to `.munchie_media/`, whether or not you have converted.
 
-The `.munchie_media/` folder lives inside your models directory and is included in your existing volume mount, so it persists alongside your models automatically. The standard "Create Backup" only covers `*-munchie.json` metadata — it does **not** include `.munchie_media/` image files. Pictures embedded in `.3mf` files can be recreated with Regenerate, but **images you added yourself cannot**, so back up the `.munchie_media/` folder together with your models.
+Picture files are named after their content, so models with the same picture share one file. A file is removed only when no model or collection uses it any more.
+
+### Undoing it
+**Undo Conversion** puts the converted metadata files back byte for byte as they were.
+
+- Edits made to those models after converting are removed from the library. Each edited file is first copied to `replaced-by-rollback/` inside that conversion's backup folder.
+- Models deleted since then stay deleted.
+- Collections are not rolled back. The saved `collections.json` is in the backup folder if you need it.
+- Pictures stay in `.munchie_media/`.
+- Undo covers one conversion at a time, newest first. Saving a model outside a conversion can also move its pictures out; Undo does not cover that.
+
+Keep the `pre-migrate-*` folders for at least 30 days. The app never deletes them.
+
+### API
+| Request | Does |
+|---|---|
+| `GET /api/migration/dry-run` | The report; changes nothing |
+| `POST /api/migration/start` with `{"confirm": true}` | Starts in the background |
+| `GET /api/migration/status` | Progress and the saved snapshots |
+| `POST /api/migration/rollback` | Undoes the newest conversion |
+| `GET /api/model-errors` | Damaged metadata files |
+
+The former `POST /api/migrate-images` has been removed.
 
 ## Technical Notes
 
-- Creates compressed `.gz` archives (80-90% size reduction)
-- Uses MD5 hashes for reliable file matching
-- Supports both `.gz` and `.json` backup formats
-- Backs up metadata files and collections; not the actual 3MF/STL model files or `.munchie_media/` images
+- A backup is one gzipped JSON document, written and read line by line so large libraries fit
+- Uses MD5 hashes to match models on restore
+- Supports both `.gz` and `.json` backup files
+- Set `MUNCHIE_BACKUP_DIR` to keep snapshots somewhere other than `data/backups/`
+- Uploaded backups have no size limit unless `MAX_BACKUP_BYTES` is set
 - All operations are local - no data sent to external servers

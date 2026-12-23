@@ -57,7 +57,7 @@ npx vitest run tests/gcodeParser.test.ts
 - New files are `<sha256 of the bytes>.<ext>`: identical images are stored once, different images never collide, and an existing file is never overwritten.
 - Files from the older `{hash12}_{parsed|user}_{n}.{ext}` scheme are still read; the sidecar just names them.
 - Files are shared, so never delete one directly. Use `mediaStore.removeUnreferenced()`, which first checks every `*-munchie.json` (including ones the listing skips) and `collections.json`, and deletes nothing if any of them cannot be read. So one corrupt or empty sidecar stops cleanup (leftover files, no data loss); the server logs why.
-- Restoring a backup never deletes media files.
+- Restoring a backup moves pictures that only the replaced files used to `data/backups/pre-restore-<date>/media/`; it destroys nothing.
 
 ### Server Utilities (`server-utils/`)
 
@@ -82,13 +82,15 @@ The `id` stored in a sidecar is kept as-is, so existing API clients and `collect
 
 - **`mediaStore.js`** — the files in `.munchie_media/`.
   - `storeDataUrl(dataUrl, modelsRoot)` — validates and writes an image; returns its name, or `null` (keep the data URL).
+  - `findUnreferenced(names, modelsRoot, otherJsonFiles)` — which of them nothing refers to.
   - `removeUnreferenced(names, modelsRoot, otherJsonFiles)` — deletes those nothing refers to. Unchanged sidecars are only stat'ed after the first call (about 50 ms at 10k models). Call it after the change is written, once per bulk operation.
   - `getMediaDir(modelsRoot)` — returns path to `.munchie_media/` directory.
 - **`imageExtractor.js`** — the v1/v2 sidecar formats.
   - `externalizeImages(model, modelsRoot)` — moves data URLs to files and turns `/api/media/` URLs sent back by the client into file names. Used by every sidecar write.
-  - `extractImages(munchieJsonPath, modelsRoot)` — migrates one file; idempotent. Reports images it had to leave inline.
   - `translateV2ToUrls(model)` — converts v2 filenames to `/api/media/` URLs for client consumption.
-  - Filenames use first 12 chars of the model hash + source + index: `{hash12}_{parsed|user}_{n}.{ext}`
+- **`migration.js`** — the v1 → v2 migration: `dryRun` (writes nothing), `start` (snapshot to `data/backups/pre-migrate-<date>/`, then convert in the background), `rollback`, `status`. A journal line is written before each sidecar is replaced; snapshots are never deleted or, on resume, overwritten. `acquire()` is the lock shared with restore. **Sidecars must only ever be replaced by tmp + rename**: the snapshot may be a hard link, so writing one in place would change the snapshot too. `migration.hooks` lets tests simulate a full disk, no hard links and a kill.
+- **`backup.js`** — app backup and restore, including `.munchie_media/`. The backup is JSON with one record per line so neither side holds it as one string. Version 1.0.0 backups are still read.
+- **`fsUtils.js`** — atomic writes, event-loop yielding and the sidecar walk used by the two above.
 
 ### Key Backend Utilities (edit in `src/utils/`, then run `npm run build:backend`)
 
@@ -134,7 +136,8 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
 - `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline base64 and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
-- `POST /api/migrate-images` — batch-migrates all indexed munchie.json files from v1 to v2 using `imageExtractor.extractImages()`. Returns `{ migrated, skipped, errors, errorList }`; a sidecar with a bad image counts in `errors` (and in `migrated` if other images were extracted). Rebuilds the index on completion.
+- `GET /api/migration/dry-run`, `POST /api/migration/start` (`{ confirm: true }`, 202), `GET /api/migration/status`, `POST /api/migration/rollback` — see `migration.js`. Start and rollback answer 409 while another such operation or a restore runs, as does backup.
+- `GET /api/model-errors` — sidecars that exist but are damaged, so not in `/api/models`. Shown in a banner above the grid.
 - `POST /api/rebuild-index` — forces a full rescan and index rebuild without a server restart.
 
 ### Settings Architecture
@@ -142,7 +145,7 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - `SettingsPage.tsx` is now a thin shell; all content lives in `src/components/settings/`:
   - `SettingsSidebar.tsx` — tab navigation sidebar (controlled by `App.tsx`)
   - Tab components: `GeneralTab`, `CategoriesTab`, `TagsTab`, `ConfigTab`, `BackupTab`, `IntegrityTab`, `SupportTab`, `ExperimentalTab`
-- **BackupTab** includes the "Migrate Images to Disk" action that calls `POST /api/migrate-images`.
+- **BackupTab** includes `ImageMigrationPanel`: check, confirm, progress and undo for the image migration.
 
 ### Testing
 
