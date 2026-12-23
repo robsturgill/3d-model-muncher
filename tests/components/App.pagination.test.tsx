@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
 import App from '../../src/App';
 import { ConfigManager } from '../../src/utils/configManager';
 // The server's own filtering, so the fake API answers as the real one does
@@ -30,10 +31,21 @@ const makeModel = (i: number) => ({
 let library: any[];
 let collections: any[];
 let requests: URL[];
+let saved: any[]; // bodies of POST /api/save-model
+let collectionsFailure: string | null;
 
-const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body) }) as any;
+const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json: async () => body, text: async () => JSON.stringify(body) }) as any;
 
-function answer(url: URL) {
+function answer(url: URL, init?: RequestInit) {
+  if (url.pathname === '/api/save-model') {
+    saved.push(JSON.parse(String(init!.body)));
+    return json({ success: true });
+  }
+  if (url.pathname === '/api/models/delete') {
+    const ids: string[] = JSON.parse(String(init!.body)).modelIds;
+    library = library.filter(m => !ids.includes(m.id));
+    return json({ success: true, deleted: ids.map(modelId => ({ modelId, type: 'json' })), errors: [] });
+  }
   const query: Record<string, any> = {};
   for (const key of new Set(url.searchParams.keys())) {
     const all = url.searchParams.getAll(key);
@@ -60,7 +72,11 @@ function answer(url: URL) {
     return json({ tags: Array.from(new Set(scope.flatMap((m: any) => m.tags))).sort() });
   }
   if (url.pathname === '/api/collections/cover-models') return json({ success: true, models: [] });
-  if (url.pathname === '/api/collections') return json({ success: true, collections });
+  if (url.pathname === '/api/collections') {
+    return collectionsFailure
+      ? json({ success: false, error: collectionsFailure }, 500)
+      : json({ success: true, collections });
+  }
   if (url.pathname === '/api/load-model') return json(library.find(m => m.id === url.searchParams.get('id')));
   if (url.pathname === '/api/model-errors') return json({ errors: [] });
   return json({ success: true });
@@ -70,6 +86,9 @@ beforeEach(() => {
   library = Array.from({ length: 200 }, (_, i) => makeModel(i));
   collections = [];
   requests = [];
+  saved = [];
+  collectionsFailure = null;
+  vi.clearAllMocks();
   const stored = new Map<string, string>([['3d-model-muncher-ui-prefs', JSON.stringify({ defaultView: 'list' })]]);
   vi.stubGlobal('localStorage', {
     getItem: (key: string) => stored.get(key) ?? null,
@@ -77,10 +96,10 @@ beforeEach(() => {
     removeItem: (key: string) => { stored.delete(key); },
   });
   vi.spyOn(console, 'debug').mockImplementation(() => {});
-  vi.stubGlobal('fetch', vi.fn(async (input: any) => {
+  vi.stubGlobal('fetch', vi.fn(async (input: any, init?: RequestInit) => {
     const url = new URL(String(input), 'http://app.test');
     requests.push(url);
-    return answer(url);
+    return answer(url, init);
   }));
 });
 
@@ -243,5 +262,189 @@ describe('App with a server-paged library', () => {
     fireEvent.click(screen.getByText('File Check', { selector: 'div' }));
     await waitFor(() => expect(unpaged()).toHaveLength(1));
     expect(unpaged()[0].searchParams.get('showHidden')).toBeNull();
+  });
+});
+
+/** Keep back the answers to matching requests until released. */
+function holdBack(matches: (url: URL) => boolean) {
+  const waiting: Array<() => void> = [];
+  const server = globalThis.fetch;
+  vi.stubGlobal('fetch', vi.fn((input: any, init?: RequestInit) => {
+    const response = server(input, init);
+    if (!matches(new URL(String(input), 'http://app.test'))) return response;
+    return new Promise<Response>(resolve => waiting.push(() => resolve(response)));
+  }));
+  return {
+    count: () => waiting.length,
+    release: () => act(async () => {
+      waiting.splice(0).forEach(send => send());
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }),
+  };
+}
+
+const unpagedList = (url: URL) => url.pathname === '/api/models' && url.searchParams.get('pageSize') === '0';
+const enterSelectionMode = () => fireEvent.click(screen.getByTestId('selection-mode-enter-button'));
+const selectVisible = () => fireEvent.click(screen.getByTitle('Select all visible models'));
+const goToPage = async (name: RegExp | string, firstRow: string) => {
+  fireEvent.click(screen.getByRole('button', { name }));
+  await screen.findByTestId(`row-${firstRow}`);
+};
+
+describe('App paging guards', () => {
+  it('drops a page that arrives after a newer one was asked for', async () => {
+    await start();
+    const second = holdBack(url => url.searchParams.get('page') === '2');
+    fireEvent.click(screen.getByRole('button', { name: '2' }));
+    await goToPage('3', 'm120');
+    expect(second.count()).toBe(1);
+
+    await second.release();
+    expect(rows()[0]).toBe('m120');
+  });
+
+  it.each([
+    ['the filters changed', () => fireEvent.click(screen.getAllByText('rare')[0]), '5 selected'],
+    ['Deselect all', () => fireEvent.click(screen.getByTitle('Deselect all models')), '0 selected'],
+  ])('ignores a late "select all matching" after %s', async (_when, change, count) => {
+    await start();
+    enterSelectionMode();
+    selectVisible();
+    const all = holdBack(unpagedList);
+    fireEvent.click(screen.getByRole('button', { name: 'Select all 198 matching models' }));
+    change();
+    await screen.findByText(count);
+
+    await all.release();
+    expect(screen.getByText(count)).toBeInTheDocument();
+  });
+
+  it('re-reads models selected on other pages before bulk editing them', async () => {
+    await start();
+    enterSelectionMode();
+    fireEvent.click(screen.getByTestId('row-m000'));
+    // Changed by someone else after page 1 was loaded
+    library[0] = { ...library[0], tags: ['rare', 'added-elsewhere'] };
+    await goToPage(/Next/, 'm060');
+    fireEvent.click(screen.getByTestId('row-m060'));
+
+    fireEvent.click(screen.getByTestId('selection-mode-edit-button'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Tags' }));
+    const input = screen.getByPlaceholderText('Add a tag...');
+    fireEvent.change(input, { target: { value: 'new' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
+
+    await waitFor(() => expect(saved).toHaveLength(2));
+    expect(saved.find(body => body.id === 'm000').tags).toEqual(['rare', 'added-elsewhere', 'new']);
+  });
+
+  it('does not open bulk edit when the other pages cannot be re-read', async () => {
+    await start();
+    enterSelectionMode();
+    fireEvent.click(screen.getByTestId('row-m000'));
+    await goToPage(/Next/, 'm060');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const server = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn(async (input: any, init?: RequestInit) =>
+      unpagedList(new URL(String(input), 'http://app.test')) ? json({}, 500) : server(input, init)));
+
+    fireEvent.click(screen.getByTestId('selection-mode-edit-button'));
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Could not load the selected models', expect.anything()));
+    expect(screen.queryByRole('button', { name: 'Save Changes' })).not.toBeInTheDocument();
+  });
+
+  it('adds the page to the selection on "Select all", keeping other pages', async () => {
+    await start();
+    enterSelectionMode();
+    fireEvent.click(screen.getByTestId('row-m000'));
+    await goToPage(/Next/, 'm060');
+    selectVisible();
+    expect(screen.getByText('61 selected')).toBeInTheDocument();
+  });
+
+  it('scrolls the grid, not the sidebar, to the top on a page change', async () => {
+    await start();
+    const viewports = Array.from(document.querySelectorAll('[data-radix-scroll-area-viewport]'));
+    const grid = viewports.find(v => v.contains(screen.getByTestId('row-m000')))!;
+    const others = viewports.filter(v => v !== grid);
+    expect(others.length).toBeGreaterThan(0);
+    // jsdom has no layout, so give each a position to lose
+    viewports.forEach(v => Object.defineProperty(v, 'scrollTop', { value: 500, writable: true }));
+
+    fireEvent.click(screen.getByRole('button', { name: /Next/ }));
+    expect(grid.scrollTop).toBe(0);
+    others.forEach(v => expect(v.scrollTop).toBe(500));
+  });
+
+  it('moves back to the last page when the library shrinks under it', async () => {
+    await start();
+    await goToPage('4', 'm180');
+    library = library.slice(0, 100);
+    fireEvent.click(screen.getByText('Refresh'));
+    await screen.findByText('100 models · page 2 of 2');
+    await screen.findByTestId('row-m060');
+  });
+
+  it('sends one search request once typing pauses', async () => {
+    await start();
+    const box = screen.getByRole('textbox', { name: 'Search models' });
+    for (const value of ['m', 'mo', 'model 00']) fireEvent.change(box, { target: { value } });
+    await waitFor(() => expect(rows()).toHaveLength(10));
+    const searches = modelRequests().map(u => u.searchParams.get('search')).filter(Boolean);
+    expect(searches).toEqual(['model 00']);
+  });
+
+  it('takes deleted models off the page without waiting for the reload', async () => {
+    await start();
+    enterSelectionMode();
+    fireEvent.click(screen.getByTestId('row-m000'));
+    fireEvent.click(screen.getByTestId('selection-mode-delete-button'));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const reload = holdBack(url => url.pathname === '/api/models');
+    fireEvent.click(screen.getByRole('button', { name: 'Delete Metadata Only' }));
+
+    await screen.findByText('197 models · page 1 of 4');
+    expect(rows()).not.toContain('m000');
+    await waitFor(() => expect(reload.count()).toBeGreaterThan(0));
+  });
+});
+
+describe('App with collections', () => {
+  const banner = () => screen.queryByTestId('collections-error');
+  const collectionsChanged = () => act(async () => { window.dispatchEvent(new Event('collection-updated')); });
+
+  it('says why the collections could not be read, until they can be', async () => {
+    collectionsFailure = 'collections.json is damaged';
+    await start();
+    expect(await screen.findByTestId('collections-error')).toHaveTextContent('collections.json is damaged');
+
+    collectionsFailure = null;
+    await collectionsChanged();
+    await waitFor(() => expect(banner()).not.toBeInTheDocument());
+
+    collectionsFailure = 'damaged again';
+    await collectionsChanged();
+    expect(await screen.findByTestId('collections-error')).toHaveTextContent('damaged again');
+  });
+
+  it('keeps showing and selecting members with Show Hidden off', async () => {
+    collections = [{ id: 'c1', name: 'Favourites', modelIds: ['m007', 'm010', 'm199'], tags: [] }];
+    library[7].inCollection = true;
+    library[10].inCollection = true;
+    await start(); // m199 is hidden by hand, the others only as members
+    fireEvent.click(screen.getByText('Collections', { selector: 'div' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Favourites/ }));
+    await screen.findByText('Model 199');
+    enterSelectionMode();
+    selectVisible();
+    expect(screen.getByText('3 selected')).toBeInTheDocument();
+
+    fireEvent.click(screen.getAllByRole('switch')[0]);
+
+    await waitFor(() => expect(screen.queryByText('Model 199')).not.toBeInTheDocument());
+    expect(screen.getByText('Model 007')).toBeInTheDocument();
+    expect(screen.getByText('Model 010')).toBeInTheDocument();
+    expect(screen.getByText('2 selected')).toBeInTheDocument();
   });
 });

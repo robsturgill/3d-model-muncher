@@ -84,6 +84,52 @@ describe('ImageMigrationPanel', () => {
 
     expect(await screen.findByTestId('migration-message')).toHaveTextContent('Put back 3 metadata file(s).');
     await waitFor(() => expect(onLibraryChanged).toHaveBeenCalled());
+    const call = server.calls.find((c) => c.url === '/api/migration/rollback')!;
+    expect(JSON.parse(String(call.init!.body))).toEqual({ confirm: true });
+  });
+
+  it('says what an undo left undone', async () => {
+    const user = userEvent.setup();
+    serve({
+      '/api/migration/status': () => ({ job: null, snapshots: [snapshot] }),
+      '/api/migration/rollback': () => ({
+        restored: 3,
+        changedSince: ['a'], keptIn: 'kept-x',
+        missing: ['a', 'b'],
+        replaced: ['a', 'b', 'c'],
+        errors: ['a', 'b', 'c', 'd'],
+        unusable: ['a', 'b', 'c', 'd', 'e'],
+        untracked: 6, snapshot: 'pre-migrate-x',
+      }),
+    });
+    render(<ImageMigrationPanel />);
+
+    await user.click(await screen.findByTestId('migration-undo-button'));
+    await user.click(screen.getByTestId('migration-confirm-button'));
+
+    const message = await screen.findByTestId('migration-message');
+    expect(message).toHaveTextContent('1 had been edited since converting');
+    expect(message).toHaveTextContent('data/backups/kept-x.');
+    expect(message).toHaveTextContent('2 were not found');
+    expect(message).toHaveTextContent('3 now belong to a different model file');
+    expect(message).toHaveTextContent('4 could not be restored');
+    expect(message).toHaveTextContent('5 have a missing or damaged saved copy');
+    expect(message).toHaveTextContent('6 converted file(s) are no longer listed');
+    expect(message).toHaveTextContent('data/backups/pre-migrate-x/files');
+  });
+
+  it('warns when the record of a conversion is damaged, naming the runs', async () => {
+    serve({
+      '/api/migration/status': () => ({
+        job: null,
+        unreadableRuns: ['pre-migrate-unreadable'],
+        snapshots: [{ ...snapshot, name: 'pre-migrate-damaged', journalDamaged: true }, snapshot],
+      }),
+    });
+    render(<ImageMigrationPanel />);
+
+    const warning = await screen.findByRole('alert');
+    expect(warning).toHaveTextContent('record of an earlier conversion is damaged (pre-migrate-unreadable, pre-migrate-damaged)');
   });
 
   it('says when a conversion did not finish', async () => {
