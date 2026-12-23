@@ -9,6 +9,7 @@ try { require('dotenv').config(); } catch (e) { /* dotenv not installed or not n
 const { scanDirectory } = require('./dist-backend/utils/threeMFToJson');
 const { ConfigManager } = require('./dist-backend/utils/configManager');
 const modelIndex = require('./server-utils/modelIndex');
+const modelQuery = require('./server-utils/modelQuery');
 const imageExtractor = require('./server-utils/imageExtractor');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
@@ -284,6 +285,11 @@ function saveCollections(collections) {
   }
 }
 
+function collectionMemberIds(collectionId) {
+  const collection = loadCollections().find(c => c && c.id === collectionId);
+  return collection ? toCollectionView(collection).modelIds : [];
+}
+
 // Build the index if it is empty, or was built for a different models directory.
 function ensureModelIndex() {
   const root = path.resolve(getAbsoluteModelsPath());
@@ -429,6 +435,33 @@ app.get('/api/collections', (req, res) => {
     res.json({ success: true, collections: cols.map(toCollectionView) });
   } catch (e) {
     res.status(500).json({ success: false, error: 'Failed to load collections' });
+  }
+});
+
+// The models whose thumbnails collection covers show, so the client does not need
+// the whole library to draw them: the chosen cover and the first few with a picture.
+app.get('/api/collections/cover-models', (req, res) => {
+  try {
+    ensureModelIndex();
+    const byId = new Map(modelIndex.getAll().map(m => [m.id, m]));
+    const wanted = new Map();
+    for (const collection of loadCollections().map(toCollectionView)) {
+      const cover = byId.get(collection.coverModelId);
+      if (cover) wanted.set(cover.id, cover);
+      let pictures = 0;
+      for (const id of collection.modelIds) {
+        if (pictures >= 4) break;
+        const model = byId.get(id);
+        if (model && model.thumbnailUrl) {
+          wanted.set(id, model);
+          pictures++;
+        }
+      }
+    }
+    res.json({ success: true, models: Array.from(wanted.values()) });
+  } catch (e) {
+    console.error('/api/collections/cover-models error:', e);
+    res.status(500).json({ success: false, error: 'Failed to load collection covers' });
   }
 });
 
@@ -1137,9 +1170,10 @@ app.post('/api/save-model', async (req, res) => {
 // API endpoint to get model data with optional server-side filtering, sorting, and pagination.
 // Query params:
 //   page (default 1), pageSize (default 50, 0 = all),
-//   search, category, printStatus (all|printed|unprinted), license, fileType (all|3mf|stl),
+//   search, category, printStatus (all|printed|unprinted|not-printed), license, fileType (all|3mf|stl),
 //   tags (comma-separated), showHidden (true|false), showMissingImages (true|false),
-//   ids (repeatable: ?ids=a&ids=b — only those models),
+//   ids (repeatable: ?ids=a&ids=b — only those models), filePath (repeatable),
+//   collectionId (only that collection's members), tag (repeatable, may contain commas),
 //   sort (none|name_asc|name_desc|modified_asc|modified_desc)
 app.get('/api/models', async (req, res) => {
   try {
@@ -1147,95 +1181,16 @@ app.get('/api/models', async (req, res) => {
     // without calling buildIndex, and a changed models directory.
     ensureModelIndex();
 
-    let models = modelIndex.getAll();
+    const { sort, page, pageSize: pageSizeParam, collectionId } = req.query;
 
-    // --- Filtering ---
-    const { search, category, printStatus, license, fileType, tags, showHidden, showMissingImages, sort, page, pageSize: pageSizeParam, ids } = req.query;
-
-    if (ids !== undefined) {
-      const wanted = new Set([].concat(ids));
-      models = models.filter(m => wanted.has(m.id));
+    let memberIds = null;
+    if (typeof collectionId === 'string' && collectionId && collectionId !== 'all') {
+      memberIds = collectionMemberIds(collectionId);
     }
-
-    // Hidden models are included unless the caller opts out: collection members
-    // are hidden, and the client needs them for collection views and covers.
-    if (showHidden === 'false') {
-      models = models.filter(m => !m.hidden);
-    }
-
-    // showMissingImages
-    if (showMissingImages === 'true') {
-      models = models.filter(m => !m.hasImages);
-    }
-
-    // search — matches name or tags
-    if (search && typeof search === 'string' && search.trim()) {
-      const q = search.toLowerCase().trim();
-      models = models.filter(m =>
-        (m.name || '').toLowerCase().includes(q) ||
-        (m.tags || []).some(t => t.toLowerCase().includes(q))
-      );
-    }
-
-    // category
-    if (category && typeof category === 'string' && category !== 'all') {
-      models = models.filter(m => (m.category || '').toLowerCase() === category.toLowerCase());
-    }
-
-    // printStatus
-    if (printStatus === 'printed') {
-      models = models.filter(m => m.isPrinted);
-    } else if (printStatus === 'unprinted') {
-      models = models.filter(m => !m.isPrinted);
-    }
-
-    // license
-    if (license && typeof license === 'string' && license !== 'all') {
-      models = models.filter(m => m.license === license);
-    }
-
-    // fileType
-    if (fileType && typeof fileType === 'string' && fileType !== 'all') {
-      const ext = fileType.toLowerCase();
-      models = models.filter(m => {
-        const p = (m.filePath || m.modelUrl || '').toLowerCase();
-        return p.endsWith('.' + ext);
-      });
-    }
-
-    // tags — comma-separated, AND logic (model must have ALL specified tags)
-    if (tags && typeof tags === 'string' && tags.trim()) {
-      const selectedTags = tags.split(',').map(t => t.trim().toLowerCase()).filter(Boolean);
-      if (selectedTags.length > 0) {
-        models = models.filter(m =>
-          selectedTags.every(st => (m.tags || []).some(mt => mt.toLowerCase() === st))
-        );
-      }
-    }
-
-    // --- Sorting ---
-    const sortKey = (typeof sort === 'string' ? sort : 'none');
-    if (sortKey && sortKey !== 'none') {
-      const getTimestamp = (m) => {
-        const v = m.lastModified || m.created || '';
-        const t = Date.parse(v || '');
-        return isNaN(t) ? 0 : t;
-      };
-      switch (sortKey) {
-        case 'name_asc':
-          models.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-          break;
-        case 'name_desc':
-          models.sort((a, b) => (b.name || '').localeCompare(a.name || ''));
-          break;
-        case 'modified_desc':
-          models.sort((a, b) => getTimestamp(b) - getTimestamp(a));
-          break;
-        case 'modified_asc':
-          models.sort((a, b) => getTimestamp(a) - getTimestamp(b));
-          break;
-      }
-    }
+    const models = modelQuery.sortModels(
+      modelQuery.filterModels(modelIndex.getAll(), req.query, memberIds),
+      sort
+    );
 
     const total = models.length;
 
@@ -1251,6 +1206,8 @@ app.get('/api/models', async (req, res) => {
         const actualPage = isNaN(p) || p < 1 ? 1 : p;
         const start = (actualPage - 1) * actualPageSize;
         const paginatedModels = models.slice(start, start + actualPageSize);
+        // What the page follows in sort order, so the client can place collection cards
+        const before = start > 0 ? models[Math.min(start, models.length) - 1] : null;
 
         console.log(`API /models served page ${actualPage} (${paginatedModels.length}/${total} models)`);
         res.json({
@@ -1259,6 +1216,7 @@ app.get('/api/models', async (req, res) => {
           page: actualPage,
           pageSize: actualPageSize,
           totalPages: Math.ceil(total / actualPageSize),
+          previous: before ? { name: before.name, created: before.created, lastModified: before.lastModified } : null,
         });
       } else {
         // pageSize=0: return all as flat array
