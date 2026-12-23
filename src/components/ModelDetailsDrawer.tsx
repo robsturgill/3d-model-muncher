@@ -1138,7 +1138,7 @@ export function ModelDetailsDrawer({
       : {};
 
     const existingUserImages: any[] = Array.isArray(udObj.images) ? udObj.images.slice() : [];
-    // Store as {id, data} so the server's extractNewUserImages extracts it to .munchie_media/
+    // Store as {id, data} so the server extracts it to .munchie_media/
     existingUserImages.push({ id: `capture-${Date.now()}`, data: dataUrl });
     udObj.images = existingUserImages;
 

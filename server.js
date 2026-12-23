@@ -10,6 +10,7 @@ const { scanDirectory } = require('./dist-backend/utils/threeMFToJson');
 const { ConfigManager } = require('./dist-backend/utils/configManager');
 const modelIndex = require('./server-utils/modelIndex');
 const imageExtractor = require('./server-utils/imageExtractor');
+const mediaStore = require('./server-utils/mediaStore');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -618,6 +619,35 @@ function protectModelFileWrite(targetPath) {
   return targetPath;
 }
 
+/**
+ * Delete those media files that no sidecar or collection refers to any more.
+ * `keptBy` is the sidecar that replaced the one naming them, which spares a
+ * library-wide check when nothing was dropped.
+ */
+function removeUnusedMedia(names, keptBy) {
+  for (const name of mediaStore.mediaReferences(keptBy)) names.delete(name);
+  if (names.size === 0) return;
+  mediaStore.removeUnreferenced(names, getAbsoluteModelsPath(), [collectionsFilePath]);
+}
+
+/** Media files named by a sidecar, to check once it has been changed or removed. */
+function mediaOf(munchieJsonPath) {
+  try {
+    return mediaStore.mediaReferences(JSON.parse(fs.readFileSync(munchieJsonPath, 'utf8')));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Write a freshly generated sidecar in the v2 format. */
+function writeNewSidecar(jsonPath, metadata) {
+  imageExtractor.externalizeImages(metadata, getAbsoluteModelsPath());
+  metadata.imageVersion = 2;
+  const tmpPath = `${jsonPath}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(metadata, null, 2), 'utf8');
+  fs.renameSync(tmpPath, jsonPath);
+}
+
   // Helper: ensure munchie JSON has userDefined.thumbnail and imageOrder when appropriate
 async function postProcessMunchieFile(absoluteFilePath) {
   try {
@@ -1030,17 +1060,6 @@ app.post('/api/save-model', async (req, res) => {
       updated.userDefined = mergedUDObj;
     }
 
-    // For v2 models: normalize the incoming data (client sends /api/media/ URLs
-    // back; convert them to bare filenames before persisting), then delete any
-    // image files that were removed by the user, then extract any newly added
-    // base64 images out to .munchie_media/.
-    if (updated.imageVersion === 2) {
-      const modelsRoot = getAbsoluteModelsPath();
-      imageExtractor.untranslateV2Urls(updated);
-      imageExtractor.deleteOrphanedImages(existing, updated, modelsRoot);
-      imageExtractor.extractNewUserImages(updated, modelsRoot);
-    }
-
     // Ensure the directory exists
     const dir = path.dirname(absoluteFilePath);
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
@@ -1076,6 +1095,8 @@ app.post('/api/save-model', async (req, res) => {
     const safeTargetPath = protectModelFileWrite(absoluteFilePath);
     // Persist a suffixed id while we are writing this sidecar anyway
     if (updated.id) updated.id = modelIndex.resolveId(safeTargetPath, updated.id);
+    // Images go to .munchie_media/, which also upgrades a v1 sidecar to v2
+    imageExtractor.externalizeImages(updated, getAbsoluteModelsPath());
     const tmpPath = safeTargetPath + '.tmp';
     fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2), 'utf8');
     fs.renameSync(tmpPath, safeTargetPath);
@@ -1086,14 +1107,8 @@ app.post('/api/save-model', async (req, res) => {
     } catch (e) {
       console.warn('postProcessMunchieFile failed after save for', safeTargetPath, e);
     }
-    // Extract any base64 images to .munchie_media/ on every save.
-    // For v1 models this upgrades them to imageVersion: 2 in-place (phasing out inline base64).
-    // For v2 models this is a no-op (extractImages skips files already at imageVersion: 2).
-    try {
-      imageExtractor.extractImages(safeTargetPath, getAbsoluteModelsPath());
-    } catch (e) {
-      console.warn('[save-model] Image extraction failed:', safeTargetPath, e.message);
-    }
+    // Images this save dropped go too, unless something else still uses them
+    removeUnusedMedia(mediaStore.mediaReferences(existing), updated);
     // Read back the saved file and return it as the authoritative refreshed model
     let refreshedModel = undefined;
     try {
@@ -1291,7 +1306,13 @@ app.post('/api/scan-models', async (req, res) => {
   try {
     const { fileType = "3mf", stream = false } = req.body; // "3mf" or "stl" only
     const dir = getModelsDirectory();
-    const result = await scanDirectory(dir, fileType);
+    const result = await scanDirectory(dir, fileType, {
+      // New sidecars are v2 from the start; existing ones are not migrated here
+      beforeWrite: (metadata) => {
+        imageExtractor.externalizeImages(metadata, getAbsoluteModelsPath());
+        metadata.imageVersion = 2;
+      },
+    });
 
     // After scanning, also run legacy image migration on munchie files so that
     // generated files do not contain top-level `thumbnail` or `images` fields.
@@ -1627,11 +1648,25 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
     const requestedPaths = new Map((Array.isArray(modelIds) ? modelIds : [])
       .map(id => [id, modelIndex.getMunchieJsonPath(id)]));
 
+    // Pictures the old sidecars named; checked once, after everything is rewritten
+    const replacedMedia = new Set();
+
     // Helper to regenerate from an absolute model file path and target jsonPath
     async function regenerateFromPaths(modelFilePath, jsonPath, idForModel) {
       try {
         if (!fs.existsSync(modelFilePath)) {
           return { error: 'Model file not found' };
+        }
+
+        const buffer = fs.readFileSync(modelFilePath);
+        const hash = computeMD5(buffer);
+        let newMetadata;
+        if (modelFilePath.toLowerCase().endsWith('.3mf')) {
+          newMetadata = await parse3MF(modelFilePath, idForModel, hash);
+        } else if (modelFilePath.toLowerCase().endsWith('.stl')) {
+          newMetadata = await parseSTL(modelFilePath, idForModel, hash);
+        } else {
+          return { error: 'Unsupported file type' };
         }
 
         // Backup user-managed fields from existing JSON if present
@@ -1653,17 +1688,6 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
           related_files: Array.isArray(currentData.related_files) ? currentData.related_files : [],
           userDefined: currentData.userDefined && typeof currentData.userDefined === 'object' ? currentData.userDefined : {}
         };
-
-        const buffer = fs.readFileSync(modelFilePath);
-        const hash = computeMD5(buffer);
-        let newMetadata;
-        if (modelFilePath.toLowerCase().endsWith('.3mf')) {
-          newMetadata = await parse3MF(modelFilePath, idForModel, hash);
-        } else if (modelFilePath.toLowerCase().endsWith('.stl')) {
-          newMetadata = await parseSTL(modelFilePath, idForModel, hash);
-        } else {
-          return { error: 'Unsupported file type' };
-        }
 
         // Preserve STL printSettings (user-managed) but let 3MF refresh them from parsed metadata
         // Keep the id the model already has: collections refer to it
@@ -1741,15 +1765,12 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
         if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
 
         // Write the regenerated file and post-process
-        fs.writeFileSync(jsonPath, JSON.stringify(mergedMetadata, null, 2), 'utf8');
-        await postProcessMunchieFile(jsonPath);
-
-        // Extract base64 images to .munchie_media/ so regenerated files are immediately v2
-        try {
-          imageExtractor.extractImages(jsonPath, getAbsoluteModelsPath());
-        } catch (e) {
-          console.warn('[regenerate] Image extraction failed for', jsonPath, e.message);
+        writeNewSidecar(jsonPath, mergedMetadata);
+        const keptMedia = mediaStore.mediaReferences(mergedMetadata);
+        for (const name of mediaStore.mediaReferences(currentData)) {
+          if (!keptMedia.has(name)) replacedMedia.add(name);
         }
+        await postProcessMunchieFile(jsonPath);
 
         return { success: true };
       } catch (error) {
@@ -1814,6 +1835,8 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
         }
       }
     }
+
+    removeUnusedMedia(replacedMedia);
 
     // Rebuild index after regeneration
     if (processed > 0) {
@@ -1968,7 +1991,7 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
           // Ensure directory exists for jsonPath
           const jdir = path.dirname(jsonPath);
           if (!fs.existsSync(jdir)) fs.mkdirSync(jdir, { recursive: true });
-          fs.writeFileSync(jsonPath, JSON.stringify(mergedMetadata, null, 2), 'utf8');
+          writeNewSidecar(jsonPath, mergedMetadata);
           await postProcessMunchieFile(jsonPath);
           // Visible to the id check for the next file in this batch
           modelIndex.refresh(jsonPath);
@@ -2569,6 +2592,7 @@ app.post('/api/delete-models', (req, res) => {
   const resolvedModelsDir = path.resolve(modelsDir);
   let deleted = [];
   let errors = [];
+  const removedMedia = new Set();
   ensureModelIndex();
   // Sidecar -> listed id for every model these files belong to, taken up front
   const affected = new Map();
@@ -2587,6 +2611,7 @@ app.post('/api/delete-models', (req, res) => {
     }
     try {
       if (fs.existsSync(filePath)) {
+        if (filePath.endsWith('-munchie.json')) mediaOf(filePath).forEach(name => removedMedia.add(name));
         fs.unlinkSync(filePath);
         deleted.push(file);
       }
@@ -2600,6 +2625,7 @@ app.post('/api/delete-models', (req, res) => {
       if (modelIndex.refresh(jsonPath) === null) gone.push(id);
     }
     pruneModelsFromCollections(gone);
+    removeUnusedMedia(removedMedia);
   }
   res.json({ success: errors.length === 0, deleted, errors });
 });
@@ -2862,6 +2888,7 @@ app.delete('/api/models/delete', async (req, res) => {
       return { modelId, jsonPath: null, model: allModels.find(m => m.id === modelId) };
     });
     const handled = [];
+    const removedMedia = new Set();
 
     for (const { modelId, model, jsonPath: indexedJsonPath } of targets) {
       console.log(`Processing model ID: ${modelId}`);
@@ -2927,6 +2954,7 @@ app.delete('/api/models/delete', async (req, res) => {
         try {
           console.log(`Attempting to delete file: ${fileInfo.path}`);
           if (fs.existsSync(fileInfo.path)) {
+            if (fileInfo.type === 'json') mediaOf(fileInfo.path).forEach(name => removedMedia.add(name));
             fs.unlinkSync(fileInfo.path);
             console.log(`Successfully deleted: ${fileInfo.path}`);
             deleted.push({ modelId, type: fileInfo.type, path: path.relative(modelsDir, fileInfo.path) });
@@ -2946,6 +2974,7 @@ app.delete('/api/models/delete', async (req, res) => {
       if (modelIndex.refresh(sidecar) === null) gone.push(modelId);
     }
     pruneModelsFromCollections(gone);
+    removeUnusedMedia(removedMedia);
 
   console.log(`Deletion summary: ${deleted.length} files deleted, ${errors.length} errors`);
   safeLog('Deleted files:', deleted);
@@ -3590,13 +3619,11 @@ app.post('/api/migrate-images', async (req, res) => {
 
     for (const jsonPath of allPaths) {
       const result = imageExtractor.extractImages(jsonPath, modelsRoot);
-      if (result.migrated) {
-        migrated++;
-      } else if (result.skipped) {
-        skipped++;
-      } else {
+      if (result.migrated) migrated++;
+      if (result.skipped) skipped++;
+      if (result.error) {
         errors++;
-        if (result.error) errorList.push({ path: path.basename(jsonPath), error: result.error });
+        errorList.push({ path: path.basename(jsonPath), error: result.error });
       }
     }
 

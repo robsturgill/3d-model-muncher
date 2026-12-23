@@ -21,6 +21,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { toMediaName } = require('./mediaStore');
 
 /** @type {Map<string, object>} sidecar path -> lightweight entry */
 let entries = new Map();
@@ -100,6 +101,8 @@ function toLightweight(model, munchieJsonPath) {
         mediaFile = (typeof imgEntry === 'object' && imgEntry.file) ? imgEntry.file : null;
       }
     }
+    // An image left inline has no file; the thumbnail endpoint decodes it
+    mediaFile = toMediaName(mediaFile);
     if (mediaFile) entry._resolvedThumbnailUrl = `/api/media/${encodeURIComponent(mediaFile)}`;
   }
 

@@ -353,7 +353,12 @@ function generateUniqueId(filePath: string, hash?: string): string {
   return `${cleanPath}${hashSuffix}`;
 }
 
-export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"): Promise<{ processed: number; skipped: number; }> {
+export interface ScanOptions {
+  /** Called with the metadata of each new sidecar before it is written; may change it. */
+  beforeWrite?: (metadata: ModelMetadata) => void;
+}
+
+export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf", options: ScanOptions = {}): Promise<{ processed: number; skipped: number; }> {
 
   async function recurse(currentDir: string): Promise<{ processed: number; skipped: number; }> {
     console.log(`Scanning: ${currentDir}`);
@@ -394,6 +399,7 @@ export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"
           const hash = computeMD5(buffer);
           const uniqueId = generateUniqueId(fullPath, hash);
           const metadata = await parse3MF(fullPath, uniqueId, hash);
+          options.beforeWrite?.(metadata);
 
           fs.writeFileSync(outPath, JSON.stringify(metadata, null, 2), "utf-8");
           console.log(`✅ Created JSON for: ${outPath}`);
@@ -415,6 +421,7 @@ export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"
           const hash = computeMD5(buffer);
           const uniqueId = generateUniqueId(fullPath, hash);
           const metadata = await parseSTL(fullPath, uniqueId, hash);
+          options.beforeWrite?.(metadata);
 
           fs.writeFileSync(outPath, JSON.stringify(metadata, null, 2), "utf-8");
           console.log(`✅ Created JSON for STL: ${outPath}`);
