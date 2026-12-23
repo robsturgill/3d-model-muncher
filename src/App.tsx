@@ -566,9 +566,10 @@ function AppContent() {
             description: "Check console for details"
           });
         }
-        // After processing deletion results, refresh model metadata to ensure UI shows latest state
+        // The server also pruned the deleted ids from collections, so reload
+        // those along with the models
         try {
-          await handleRefreshModels();
+          await refreshCollections();
         } catch (err) {
           console.error('Failed to refresh models after deletion:', err);
         }

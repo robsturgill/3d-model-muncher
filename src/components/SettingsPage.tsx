@@ -1437,6 +1437,8 @@ export function SettingsPage({
       // Remove from UI
       const updatedModels = removeDuplicates(models, group, keepModelId);
       onModelsUpdate(updatedModels);
+      // The server pruned the deleted ids from collections; have App reload them
+      window.dispatchEvent(new Event('collection-updated'));
       // Update duplicate groups
       const updatedGroups = duplicateGroups.filter(g => g.hash !== group.hash);
       setDuplicateGroups(updatedGroups);

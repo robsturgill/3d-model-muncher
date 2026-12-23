@@ -74,6 +74,68 @@ describe('GET /api/models and hidden models', () => {
   });
 });
 
+describe('deleting a model', () => {
+  let collectionId: string;
+
+  beforeEach(async () => {
+    seed('a.stl', { id: 'a' });
+    seed('b.stl', { id: 'b' });
+    seed('c.stl', { id: 'c' });
+    await reindex();
+    const res = await request(app).post('/api/collections').send({
+      name: 'Set',
+      modelIds: ['a', 'b', 'c'],
+      coverModelId: 'a',
+      groups: [{ name: 'G', modelIds: ['a', 'b'] }],
+    });
+    collectionId = res.body.collection.id;
+    await request(app).post('/api/collections').send({ name: 'Other', modelIds: ['c'] });
+  });
+
+  function expectAPruned() {
+    const [set, other] = readCollections();
+    expect(set.id).toBe(collectionId);
+    expect(set.modelIds).toEqual(['b', 'c']);
+    expect(set.groups[0].modelIds).toEqual(['b']);
+    expect(set.coverModelId).toBeUndefined();
+    expect(other.modelIds).toEqual(['c']);
+  }
+
+  it('metadata-only delete removes it from the list and from collections', async () => {
+    const res = await request(app).delete('/api/models/delete').send({ modelIds: ['a'], fileTypes: ['json'] });
+    expect(res.body.success).toBe(true);
+    expect(await ids()).toEqual(['b', 'c']);
+    expectAPruned();
+    expect((await request(app).get('/api/load-model?id=a')).status).toBe(404);
+    // no junk sidecar for a model that is gone
+    const save = await request(app).post('/api/save-model').send({ id: 'a', notes: 'x' });
+    expect(save.status).toBe(404);
+    expect(fs.existsSync(sidecarPath('a.stl'))).toBe(false);
+  });
+
+  it('POST /api/delete-models removes it from the list and from collections', async () => {
+    const res = await request(app).post('/api/delete-models').send({ files: ['a.stl', 'a-stl-munchie.json'] });
+    expect(res.body.success).toBe(true);
+    expect(await ids()).toEqual(['b', 'c']);
+    expectAPruned();
+  });
+
+  it('leaves collections alone when the file to delete does not belong to a model', async () => {
+    fs.writeFileSync(path.join(tmp.root, 'notes.txt'), 'x');
+    const before = fs.readFileSync(collectionsFile, 'utf8');
+    await request(app).post('/api/delete-models').send({ files: ['notes.txt'] });
+    expect(fs.readFileSync(collectionsFile, 'utf8')).toBe(before);
+    expect(await ids()).toEqual(['a', 'b', 'c']);
+  });
+
+  it('deletes an upper-case .STL model file', async () => {
+    seed('Wedge.STL', { id: 'wedge' });
+    await reindex();
+    await request(app).delete('/api/models/delete').send({ modelIds: ['wedge'], fileTypes: ['json', 'stl'] });
+    expect(fs.existsSync(path.join(tmp.root, 'Wedge.STL'))).toBe(false);
+  });
+});
+
 describe('sidecars that share an id', () => {
   const FIRST = 'uploads/part.stl';
   const SECOND = 'folderA/part.stl';
@@ -116,6 +178,33 @@ describe('sidecars that share an id', () => {
     const second = (await byPath())[SECOND];
     const res = await request(app).get('/api/load-model').query({ filePath: 'folderA/part-stl-munchie.json' });
     expect(res.body.id).toBe(second);
+  });
+
+  it('deletes only the one asked for', async () => {
+    const second = (await byPath())[SECOND];
+    await request(app).delete('/api/models/delete').send({ modelIds: [second], fileTypes: ['json', 'stl'] });
+    expect(fs.existsSync(path.join(tmp.root, SECOND))).toBe(false);
+    expect(fs.existsSync(path.join(tmp.root, FIRST))).toBe(true);
+    expect(await ids()).toEqual(['part']);
+  });
+
+  it('deletes both in one request', async () => {
+    const listed = await byPath();
+    const res = await request(app).delete('/api/models/delete')
+      .send({ modelIds: [listed[FIRST], listed[SECOND]], fileTypes: ['json', 'stl'] });
+    expect(res.body.errors).toEqual([]);
+    expect(await ids()).toEqual([]);
+  });
+
+  it('keeps a collection member its id after the other one is deleted', async () => {
+    const second = (await byPath())[SECOND];
+    await request(app).post('/api/collections').send({ name: 'Set', modelIds: [second] });
+    expect(readSidecar(SECOND)).toMatchObject({ id: second, hidden: true });
+
+    await request(app).delete('/api/models/delete').send({ modelIds: ['part'], fileTypes: ['json', 'stl'] });
+    expect(await ids()).toEqual([second]);
+    expect(readCollections()[0].modelIds).toEqual([second]);
+    expect((await list())[0].hidden).toBe(true);
   });
 
   it('keeps both ids when regenerating by path', async () => {

@@ -326,6 +326,30 @@ function hideCollectionMembers(modelIds) {
   return unresolved;
 }
 
+// Drop deleted models from every collection: membership, groups and cover.
+function pruneModelsFromCollections(modelIds) {
+  const gone = new Set(modelIds);
+  if (gone.size === 0) return;
+  const has = list => Array.isArray(list) && list.some(id => gone.has(id));
+  let changed = false;
+  const next = loadCollections().map(collection => {
+    const affected = collection && (has(collection.modelIds) || gone.has(collection.coverModelId) ||
+      (Array.isArray(collection.groups) && collection.groups.some(group => group && has(group.modelIds))));
+    if (!affected) return collection;
+    changed = true;
+    const updated = { ...collection, lastModified: new Date().toISOString() };
+    if (Array.isArray(updated.modelIds)) updated.modelIds = updated.modelIds.filter(id => !gone.has(id));
+    if (Array.isArray(updated.groups)) {
+      updated.groups = updated.groups.map(group => group && Array.isArray(group.modelIds)
+        ? { ...group, modelIds: group.modelIds.filter(id => !gone.has(id)) }
+        : group);
+    }
+    if (gone.has(updated.coverModelId)) delete updated.coverModelId;
+    return updated;
+  });
+  if (changed) saveCollections(next);
+}
+
 // Reconcile model hidden flags: any model that is not a member of any collection
 // should not remain hidden. We scan all collections to compute the complete set
 // of member IDs, then iterate munchie files and clear `hidden` when an ID is
@@ -2545,6 +2569,16 @@ app.post('/api/delete-models', (req, res) => {
   const resolvedModelsDir = path.resolve(modelsDir);
   let deleted = [];
   let errors = [];
+  ensureModelIndex();
+  // Sidecar -> listed id for every model these files belong to, taken up front
+  const affected = new Map();
+  for (const file of files) {
+    const jsonPath = path.resolve(modelsDir, String(file))
+      .replace(/\.3mf$/i, '-munchie.json')
+      .replace(/\.stl$/i, '-stl-munchie.json');
+    const id = modelIndex.getIdForPath(jsonPath);
+    if (id) affected.set(jsonPath, id);
+  }
   files.forEach(file => {
     const filePath = path.resolve(modelsDir, file);
     if (!filePath.startsWith(resolvedModelsDir + path.sep) && filePath !== resolvedModelsDir) {
@@ -2560,9 +2594,12 @@ app.post('/api/delete-models', (req, res) => {
       errors.push({ file, error: err.message });
     }
   });
-  // Rebuild index after deletions to remove stale entries
   if (deleted.length > 0) {
-    try { modelIndex.rebuild(); } catch (e) { console.warn('[delete-models] Index rebuild failed:', e.message); }
+    const gone = [];
+    for (const [jsonPath, id] of affected) {
+      if (modelIndex.refresh(jsonPath) === null) gone.push(id);
+    }
+    pruneModelsFromCollections(gone);
   }
   res.json({ success: errors.length === 0, deleted, errors });
 });
@@ -2813,9 +2850,20 @@ app.delete('/api/models/delete', async (req, res) => {
     }
     
     scanForModels(modelsDir);
-    
-    for (const modelId of modelIds) {
-      const model = allModels.find(m => m.id === modelId);
+    ensureModelIndex();
+
+    // Resolve every id before deleting anything: removing one sidecar can change
+    // the listed id of another that shares its stored id.
+    const targets = modelIds.map(modelId => {
+      const jsonPath = modelIndex.getMunchieJsonPath(modelId);
+      const indexed = jsonPath && modelIndex.get(modelId);
+      if (indexed) return { modelId, jsonPath, model: { name: indexed.name, filePath: indexed.filePath } };
+      // Sidecars the index skips (e.g. model file already gone)
+      return { modelId, jsonPath: null, model: allModels.find(m => m.id === modelId) };
+    });
+    const handled = [];
+
+    for (const { modelId, model, jsonPath: indexedJsonPath } of targets) {
       console.log(`Processing model ID: ${modelId}`);
       
       if (!model) {
@@ -2854,7 +2902,9 @@ app.delete('/api/models/delete', async (req, res) => {
       // Add the corresponding munchie.json file only if requested
       if (typesToDelete.includes('json')) {
         let jsonFileName;
-        if (model.filePath.endsWith('.3mf')) {
+        if (indexedJsonPath) {
+          jsonFileName = indexedJsonPath;
+        } else if (model.filePath.endsWith('.3mf')) {
           jsonFileName = model.filePath.replace(/\.3mf$/i, '-munchie.json');
         } else if (model.filePath.endsWith('.stl') || model.filePath.endsWith('.STL')) {
           jsonFileName = model.filePath.replace(/\.stl$/i, '-stl-munchie.json').replace(/\.STL$/i, '-stl-munchie.json');
@@ -2869,6 +2919,8 @@ app.delete('/api/models/delete', async (req, res) => {
       }
 
       console.log('Files to delete for model:', modelId, filesToDelete);
+      const sidecar = indexedJsonPath || filesToDelete.find(f => f.type === 'json')?.path;
+      if (sidecar) handled.push({ modelId, sidecar });
 
       // Delete each file
       for (const fileInfo of filesToDelete) {
@@ -2887,6 +2939,13 @@ app.delete('/api/models/delete', async (req, res) => {
         }
       }
     }
+
+    // Drop what is no longer listed from the index and from collections
+    const gone = [];
+    for (const { modelId, sidecar } of handled) {
+      if (modelIndex.refresh(sidecar) === null) gone.push(modelId);
+    }
+    pruneModelsFromCollections(gone);
 
   console.log(`Deletion summary: ${deleted.length} files deleted, ${errors.length} errors`);
   safeLog('Deleted files:', deleted);
