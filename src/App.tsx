@@ -1,6 +1,7 @@
 import { useState, useEffect, useMemo, useRef } from "react";
 import { FilterSidebar } from "./components/FilterSidebar";
 import { ModelGrid } from "./components/ModelGrid";
+import { ModelErrorsBanner } from "./components/ModelErrorsBanner";
 import { ModelDetailsDrawer } from "./components/ModelDetailsDrawer";
 import { BulkEditDrawer } from "./components/BulkEditDrawer";
 import { CollectionCoverCollage } from "./components/CollectionCoverCollage";
@@ -1306,6 +1307,7 @@ function AppContent() {
               </div>
             </div>
           )}
+          {currentView === 'models' && <ModelErrorsBanner models={models} />}
           {currentView === 'models' ? (
             <ModelGrid
               models={filteredModels}

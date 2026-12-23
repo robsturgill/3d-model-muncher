@@ -3640,6 +3640,16 @@ app.post('/api/migrate-images', async (req, res) => {
   }
 });
 
+// Damaged sidecars, which the model list cannot include
+app.get('/api/model-errors', (req, res) => {
+  try {
+    ensureModelIndex();
+    res.json({ success: true, errors: modelIndex.getErrors() });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 // Serve static files from the build directory
 app.use(express.static(path.join(__dirname, 'build')));
 

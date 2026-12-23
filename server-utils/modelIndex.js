@@ -32,6 +32,9 @@ let pathsByStoredId = new Map();
 /** @type {Map<string, string>} id as listed -> sidecar path */
 let pathById = new Map();
 
+/** @type {Map<string, string>} path of a sidecar that cannot be listed -> why */
+let brokenByPath = new Map();
+
 /** Absolute path to the models root directory */
 let modelsRoot = '';
 
@@ -199,8 +202,15 @@ function attach(key, entry) {
 function readEntry(munchieJsonPath) {
   try {
     const raw = fs.readFileSync(munchieJsonPath, 'utf8');
-    if (!raw || raw.trim().length === 0) return null;
+    if (!raw || raw.trim().length === 0) {
+      brokenByPath.set(munchieJsonPath, 'empty file');
+      return null;
+    }
     const model = JSON.parse(raw);
+    if (!model || typeof model !== 'object' || Array.isArray(model)) {
+      brokenByPath.set(munchieJsonPath, 'not a model record');
+      return null;
+    }
 
     const paths = deriveModelPaths(path.basename(munchieJsonPath), munchieJsonPath, modelsRoot);
     if (!paths) return null;
@@ -209,9 +219,14 @@ function readEntry(munchieJsonPath) {
     model.modelUrl = paths.modelUrl;
 
     const lightweight = toLightweight(model, munchieJsonPath);
-    return lightweight.id ? lightweight : null;
+    if (lightweight.id) return lightweight;
+    brokenByPath.set(munchieJsonPath, 'has no id');
+    return null;
   } catch (e) {
-    if (e.code !== 'ENOENT') console.error(`[modelIndex] Error reading ${munchieJsonPath}:`, e.message);
+    if (e.code !== 'ENOENT') {
+      console.error(`[modelIndex] Error reading ${munchieJsonPath}:`, e.message);
+      brokenByPath.set(munchieJsonPath, e instanceof SyntaxError ? `not valid JSON: ${e.message}` : e.message);
+    }
     return null;
   }
 }
@@ -256,6 +271,7 @@ function buildIndex(absoluteModelsPath) {
   entries = new Map();
   pathsByStoredId = new Map();
   pathById = new Map();
+  brokenByPath = new Map();
   scanDirectory(modelsRoot);
   for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
   console.log(`[modelIndex] Index built: ${entries.size} model(s) in ${Date.now() - start}ms`);
@@ -281,6 +297,16 @@ function toClientEntry(entry) {
  */
 function getAll() {
   return Array.from(entries.values(), toClientEntry);
+}
+
+/**
+ * Sidecars that exist but cannot be listed because they are damaged.
+ * @returns {Array<{ path: string, error: string }>} paths relative to the models root
+ */
+function getErrors() {
+  return Array.from(brokenByPath, ([p, error]) => ({ p, error }))
+    .filter(({ p }) => fs.existsSync(p))
+    .map(({ p, error }) => ({ path: path.relative(modelsRoot, p).replace(/\\/g, '/'), error }));
 }
 
 /** Get a single lightweight entry by id. */
@@ -325,6 +351,7 @@ function idForNewModel(preferredId, munchieJsonPath) {
  */
 function refresh(munchieJsonPath) {
   const key = path.resolve(munchieJsonPath);
+  brokenByPath.delete(key);
   const lightweight = readEntry(key);
   const previousStoredId = detach(key);
   if (lightweight) attach(key, lightweight);
@@ -378,6 +405,7 @@ module.exports = {
   buildIndex,
   rebuild,
   getAll,
+  getErrors,
   get,
   getMunchieJsonPath,
   getAllMunchieJsonPaths,
