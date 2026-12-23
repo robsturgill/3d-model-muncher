@@ -345,3 +345,33 @@ describe('pictures that kept copies refer to (P2-22, P2-24)', () => {
     expect(hasMedia('late')).toBe(true);
   });
 });
+
+// Undo keeps its copies as hard links where it can, so anything that writes a
+// sidecar in place would change the copy with it
+describe('writers replace sidecars and never write into them (P3-3)', () => {
+  it.each([
+    ['saving', () => request(app).post('/api/save-model').send({ filePath: sidecarRel('a.stl'), notes: 'edited' })],
+    ['regenerating', () => request(app).post('/api/regenerate-munchie-files').send({ filePaths: ['a.stl'] })],
+    ['restoring', () => restore({ files: [{ originalPath: sidecarRel('a.stl'), content: { id: 'a-stl', name: 'other' } }] })],
+  ])('%s after a conversion leaves the saved copy as it was', async (_what, write) => {
+    seed('a.stl', { parsedImages: [png('a')], notes: 'original' });
+    const original = fs.readFileSync(sidecarPath('a.stl'), 'utf8');
+    await convert();
+    const copy = path.join(await runDir(), 'files', sidecarRel('a.stl'));
+    // An untouched sidecar shares its file with the snapshot: link it again
+    fs.unlinkSync(sidecarPath('a.stl'));
+    fs.linkSync(copy, sidecarPath('a.stl'));
+
+    await write();
+
+    expect(fs.readFileSync(sidecarPath('a.stl'), 'utf8')).not.toBe(original);
+    expect(fs.readFileSync(copy, 'utf8')).toBe(original);
+  });
+
+  it('restore only writes metadata files, not other files in the library', async () => {
+    seed('a.stl');
+    const res = await restore({ files: [{ originalPath: 'a.stl', content: { id: 'x' } }] });
+    expect(res.body.skipped).toHaveLength(1);
+    expect(fs.readFileSync(at('a.stl'), 'utf8')).toBe('solid a.stl');
+  });
+});
