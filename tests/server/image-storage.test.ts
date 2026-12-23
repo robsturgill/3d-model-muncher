@@ -34,6 +34,16 @@ afterEach(() => tmp.cleanup());
 
 // --- helpers ---------------------------------------------------------------
 
+/** Run the image migration to the end; returns the finished job. */
+async function migrate() {
+  await request(app).post('/api/migration/start').send({ confirm: true });
+  for (;;) {
+    const { body } = await request(app).get('/api/migration/status');
+    if (!body.busy) return body.job;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+}
+
 /** Bytes that start like a real PNG and differ per tag. */
 const pngBytes = (tag: string) => Buffer.concat([Buffer.from('89504e470d0a1a0a', 'hex'), Buffer.from(tag)]);
 const png = (tag: string) => `data:image/png;base64,${pngBytes(tag).toString('base64')}`;
@@ -260,9 +270,9 @@ describe('invalid image data is never written out or lost', () => {
     const data = 'data:image/png;base64,@@@@';
     seed('a.stl', { id: 'a', parsedImages: [png('good'), data] });
     await reindex();
-    const res = await request(app).post('/api/migrate-images');
+    const job = await migrate();
 
-    expect(res.body).toMatchObject({ migrated: 1, errors: 1 });
+    expect(job).toMatchObject({ migrated: 1, errorCount: 1 });
     expect(readSidecar('a.stl').parsedImages).toEqual([mediaName(pngBytes('good')), data]);
     expect(media()).toEqual([mediaName(pngBytes('good'))]);
     // the listing must not point the grid at the inline string as if it were a file
@@ -286,7 +296,7 @@ describe('invalid image data is never written out or lost', () => {
     const jpeg = Buffer.from('ffd8ffe000104a464946', 'hex');
     seed('a.stl', { id: 'a', parsedImages: [`data:image/png;base64,${jpeg.toString('base64')}`] });
     await reindex();
-    await request(app).post('/api/migrate-images');
+    await migrate();
     expect(media()).toEqual([mediaName(jpeg, 'jpg')]);
   });
 });

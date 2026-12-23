@@ -3,7 +3,7 @@ const express = require('express');
 const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
-const zlib = require('zlib');
+const os = require('os');
 const multer = require('multer');
 try { require('dotenv').config(); } catch (e) { /* dotenv not installed or not needed in production */ }
 const { scanDirectory } = require('./dist-backend/utils/threeMFToJson');
@@ -11,6 +11,8 @@ const { ConfigManager } = require('./dist-backend/utils/configManager');
 const modelIndex = require('./server-utils/modelIndex');
 const imageExtractor = require('./server-utils/imageExtractor');
 const mediaStore = require('./server-utils/mediaStore');
+const migration = require('./server-utils/migration');
+const backupStore = require('./server-utils/backup');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -2993,538 +2995,148 @@ app.delete('/api/models/delete', async (req, res) => {
   }
 });
 
-// API endpoint to create a backup of all munchie.json files
+// Where migration and restore keep the previous versions of what they change
+function getBackupRoot() {
+  if (process.env.MUNCHIE_BACKUP_DIR) return path.resolve(process.env.MUNCHIE_BACKUP_DIR);
+  if (process.env.NODE_ENV === 'test') return path.join(os.tmpdir(), 'mmm-test-backups');
+  return path.join(process.cwd(), 'data', 'backups');
+}
+
+const libraryBusy = (res) =>
+  res.status(409).json({ success: false, error: `Another operation is running (${migration.busy()}). Try again when it has finished.` });
+
+// Back up all munchie.json files, collections and the pictures they use
 app.post('/api/backup-munchie-files', async (req, res) => {
+  if (migration.busy()) return libraryBusy(res);
   try {
     const modelsDir = getAbsoluteModelsPath();
-    const backup = {
-      timestamp: new Date().toISOString(),
-      version: '1.0.0',
-      files: [],
-      // Include collections.json when present so collections are preserved in backup
-      collections: undefined
-    };
+    fs.readdirSync(modelsDir); // fail with a JSON error before the download starts
 
-    // Recursively find all munchie.json files
-    function findMunchieFiles(dir) {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        const fullPath = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          findMunchieFiles(fullPath);
-        } else if (entry.name.endsWith('-munchie.json')) {
-          try {
-            const relativePath = path.relative(modelsDir, fullPath);
-            const content = fs.readFileSync(fullPath, 'utf8');
-            const jsonData = JSON.parse(content);
-            
-            backup.files.push({
-              relativePath: relativePath.replace(/\\/g, '/'), // Normalize path separators
-              originalPath: relativePath.replace(/\\/g, '/'), // Store original path for restoration
-              content: jsonData,
-              hash: jsonData.hash || null, // Use hash for matching during restore
-              size: Buffer.byteLength(content, 'utf8')
-            });
-          } catch (error) {
-            console.error(`Error reading munchie file ${fullPath}:`, error);
-          }
-        }
-      }
-    }
-
-    findMunchieFiles(modelsDir);
-
-    // Try to include collections.json if it exists
-    try {
-      const collectionsPath = path.join(process.cwd(), 'data', 'collections.json');
-      if (fs.existsSync(collectionsPath)) {
-        const raw = fs.readFileSync(collectionsPath, 'utf8');
-        if (raw && raw.trim() !== '') {
-          const parsed = JSON.parse(raw);
-          // Normalize to an array in case file contains { collections: [...] }
-          const cols = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.collections) ? parsed.collections : []);
-          backup.collections = cols;
-        } else {
-          backup.collections = [];
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to read collections.json for backup:', e && e.message ? e.message : e);
-    }
-
-    // Compress the backup data
-    const jsonString = JSON.stringify(backup, null, 2);
-    const compressed = zlib.gzipSync(Buffer.from(jsonString, 'utf8'));
-
-    // Set headers for file download
-    const timestamp = backup.timestamp.replace(/[:.]/g, '-').slice(0, 19);
-  const filename = `munchie-backup-${timestamp}.gz`;
-    
+    const timestamp = new Date().toISOString();
     res.setHeader('Content-Type', 'application/gzip');
-    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
-    res.setHeader('Content-Length', compressed.length);
-    
-    res.send(compressed);
-    
-  const colCount = Array.isArray(backup.collections) ? backup.collections.length : 0;
-  console.log(`Backup created: ${backup.files.length} munchie.json files, ${colCount} collections, ${(compressed.length / 1024).toFixed(2)} KB compressed`);
-    
+    res.setHeader('Content-Disposition',
+      `attachment; filename="munchie-backup-${timestamp.replace(/[:.]/g, '-').slice(0, 19)}.gz"`);
+    const summary = await backupStore.createBackup({
+      modelsRoot: modelsDir,
+      collectionsFile: collectionsFilePath,
+      backupRoot: getBackupRoot(),
+      output: res,
+      timestamp,
+    });
+    console.log(`Backup created: ${summary.files} munchie.json files, ${summary.media} pictures, ${summary.collections} collections`);
+    if (summary.unreadable.length || summary.missingMedia.length) {
+      console.warn('[backup] Not included:', summary.unreadable.concat(summary.missingMedia));
+    }
   } catch (error) {
     console.error('Backup creation error:', error);
-    res.status(500).json({ success: false, error: error.message });
+    if (!res.headersSent) res.status(500).json({ success: false, error: error.message });
+    else res.destroy();
   }
 });
+
+/** Merge or replace collections.json with those from a backup. */
+function restoreCollections(incoming, strategy, errors) {
+  const counts = { restored: 0, skipped: 0, strategy };
+  try {
+    const existing = loadCollections();
+    let next = [];
+    if (strategy === 'replace') {
+      next = incoming;
+    } else {
+      // merge by id (prefer backup for matching IDs), append new ones
+      const byId = new Map(existing.map(c => [c && c.id, c]).filter(([k]) => typeof k === 'string' && k));
+      for (const c of incoming) {
+        if (c && typeof c.id === 'string' && c.id) byId.set(c.id, c);
+        else next.push({ ...c, id: makeId() }); // no id, assign one to avoid collisions
+      }
+      next = [...new Set(next.concat(Array.from(byId.values()).filter(Boolean)))];
+    }
+    if (saveCollections(next)) counts.restored = next.length;
+    else counts.skipped = incoming.length;
+  } catch (e) {
+    console.warn('Failed to restore collections from backup:', e && e.message ? e.message : e);
+    errors.push({ originalPath: 'collections.json', error: 'Failed to restore collections: ' + (e && e.message ? e.message : e) });
+  }
+  return counts;
+}
+
+/** `open` returns the backup's records; restore reads them twice. */
+async function runRestore(res, open, { strategy = 'hash-match', collectionsStrategy = 'merge' }) {
+  const release = migration.acquire('restore');
+  if (!release) return libraryBusy(res);
+  const modelsDir = getAbsoluteModelsPath();
+  try {
+    const { computeMD5 } = require('./dist-backend/utils/threeMFToJson');
+    const results = await backupStore.restore({
+      open,
+      modelsRoot: modelsDir,
+      collectionsFile: collectionsFilePath,
+      backupRoot: getBackupRoot(),
+      strategy,
+      computeMD5,
+      restoreCollections: (incoming, errors) => restoreCollections(incoming, collectionsStrategy, errors),
+    });
+    const summary = `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors` +
+      (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '');
+    res.json({
+      success: true,
+      strategy,
+      collections: { restored: 0, skipped: 0, strategy: collectionsStrategy },
+      ...results,
+      summary,
+    });
+    console.log(`Restore completed: ${summary}`);
+  } catch (error) {
+    console.error('Restore error:', error);
+    const status = error instanceof backupStore.InvalidBackup ? 400 : 500;
+    res.status(status).json({ success: false, error: error.message });
+  } finally {
+    // Also after a failure: some sidecars may already have been replaced
+    try { modelIndex.buildIndex(modelsDir); } catch (e) { console.warn('[restore] Index rebuild failed:', e.message); }
+    release();
+  }
+}
 
 // API endpoint to restore munchie.json files from backup
 app.post('/api/restore-munchie-files', async (req, res) => {
-  try {
-    const { backupData, strategy = 'hash-match', collectionsStrategy = 'merge' } = req.body;
-    
-    if (!backupData) {
-      return res.status(400).json({ success: false, error: 'No backup data provided' });
-    }
-
-    let backup;
-    try {
-      // Parse the backup data (should be uncompressed JSON)
-      backup = typeof backupData === 'string' ? JSON.parse(backupData) : backupData;
-    } catch (error) {
-      return res.status(400).json({ success: false, error: 'Invalid backup data format' });
-    }
-
-    if (!backup.files || !Array.isArray(backup.files)) {
-      return res.status(400).json({ success: false, error: 'Invalid backup structure' });
-    }
-
-    const modelsDir = getAbsoluteModelsPath();
-    const results = {
-      restored: [],
-      skipped: [],
-      errors: [],
-      strategy: strategy,
-      collections: { restored: 0, skipped: 0, strategy: collectionsStrategy }
-    };
-
-    // Create a map of existing 3MF files by their hashes for hash-based matching
-    const { computeMD5 } = require('./dist-backend/utils/threeMFToJson');
-    const existingFiles = new Map(); // hash -> { munchieJsonPath, threeMFPath, currentHash }
-    
-    function mapExistingFiles(dir) {
-      try {
-        const entries = fs.readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            mapExistingFiles(fullPath);
-          } else if (entry.name.endsWith('.3mf')) {
-            try {
-              const currentHash = computeMD5(fullPath);
-              const relativePath = path.relative(modelsDir, fullPath);
-              const munchieJsonPath = fullPath.replace(/\.3mf$/i, '-munchie.json');
-              // Always map regardless of whether the munchie.json exists so restore
-              // can recreate deleted sidecars by matching the model file.
-              existingFiles.set(currentHash, {
-                munchieJsonPath: munchieJsonPath,
-                threeMFPath: fullPath,
-                relativeMunchieJsonPath: relativePath.replace(/\.3mf$/i, '-munchie.json').replace(/\\/g, '/'),
-                currentHash: currentHash
-              });
-            } catch (error) {
-              console.error(`Error processing 3MF file ${fullPath}:`, error);
-            }
-          } else if (entry.name.endsWith('.stl') || entry.name.endsWith('.STL')) {
-            try {
-              const currentHash = computeMD5(fullPath);
-              const relativePath = path.relative(modelsDir, fullPath);
-              const munchieJsonPath = fullPath.replace(/\.stl$/i, '-stl-munchie.json');
-              existingFiles.set(currentHash, {
-                munchieJsonPath: munchieJsonPath,
-                threeMFPath: fullPath,
-                relativeMunchieJsonPath: relativePath.replace(/\.stl$/i, '-stl-munchie.json').replace(/\\/g, '/'),
-                currentHash: currentHash
-              });
-            } catch (error) {
-              console.error(`Error processing STL file ${fullPath}:`, error);
-            }
-          }
-        }
-      } catch (error) {
-        console.error(`Error scanning directory ${dir}:`, error);
-      }
-    }
-
-    mapExistingFiles(modelsDir);
-
-    // Restore collections first (optional)
-    try {
-      if (backup.collections && Array.isArray(backup.collections)) {
-        const existing = loadCollections();
-        let next = [];
-        if (collectionsStrategy === 'replace') {
-          next = backup.collections;
-        } else {
-          // merge by id (prefer backup for matching IDs), append new ones
-          const byId = new Map(existing.map(c => [c && c.id, c]).filter(([k]) => typeof k === 'string' && k));
-          for (const c of backup.collections) {
-            if (c && typeof c.id === 'string' && c.id) {
-              byId.set(c.id, c);
-            } else {
-              // no id, assign one to avoid collisions
-              const assigned = { ...c, id: makeId() };
-              next.push(assigned);
-            }
-          }
-          next = [...new Set(next.concat(Array.from(byId.values()).filter(Boolean)))];
-        }
-        if (!Array.isArray(next)) next = [];
-        if (saveCollections(next)) {
-          results.collections.restored = Array.isArray(next) ? next.length : 0;
-        } else {
-          results.collections.skipped = Array.isArray(backup.collections) ? backup.collections.length : 0;
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to restore collections from backup:', e && e.message ? e.message : e);
-      results.errors.push({ originalPath: 'collections.json', error: 'Failed to restore collections: ' + (e && e.message ? e.message : e) });
-    }
-
-    // Process each file in the backup
-    for (const backupFile of backup.files) {
-      try {
-        let targetPath;
-        let shouldRestore = false;
-        let reason = '';
-
-        if (strategy === 'hash-match' && backupFile.hash) {
-          // Try to match by 3MF file hash first
-          const existing = existingFiles.get(backupFile.hash);
-          if (existing) {
-            targetPath = existing.munchieJsonPath;
-            shouldRestore = true;
-            reason = `Hash match: ${backupFile.hash.substring(0, 8)}... -> ${path.basename(existing.threeMFPath)}`;
-          } else {
-            // If no hash match, try original path — check the model file exists even
-            // if the munchie.json sidecar was deleted.
-            const originalPath = path.join(modelsDir, backupFile.originalPath);
-            const modelPath = originalPath.replace(/-stl-munchie\.json$/i, '.stl').replace(/-munchie\.json$/i, '.3mf');
-            if (fs.existsSync(originalPath) || fs.existsSync(modelPath)) {
-              targetPath = originalPath;
-              shouldRestore = true;
-              reason = 'Path match (no hash match found)';
-            } else {
-              results.skipped.push({
-                originalPath: backupFile.originalPath,
-                reason: 'No matching file found (hash or path)'
-              });
-              continue;
-            }
-          }
-        } else if (strategy === 'path-match') {
-          // Match by original path — check the model file exists even if the munchie.json
-          // sidecar was deleted.
-          const originalPath = path.join(modelsDir, backupFile.originalPath);
-          const modelPath = originalPath.replace(/-stl-munchie\.json$/i, '.stl').replace(/-munchie\.json$/i, '.3mf');
-          if (fs.existsSync(originalPath) || fs.existsSync(modelPath)) {
-            targetPath = originalPath;
-            shouldRestore = true;
-            reason = 'Path match';
-          } else {
-            results.skipped.push({
-              originalPath: backupFile.originalPath,
-              reason: 'Original path not found'
-            });
-            continue;
-          }
-        } else {
-          // Force restore to original path (create if necessary)
-          targetPath = path.join(modelsDir, backupFile.originalPath);
-          
-          // Create directory if it doesn't exist
-          const dir = path.dirname(targetPath);
-          if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-          }
-          
-          shouldRestore = true;
-          reason = 'Force restore to original path';
-        }
-
-        if (shouldRestore) {
-          // Protect against accidentally writing to .3mf/.stl files by remapping
-          // any model file path to its corresponding munchie JSON file.
-          const safeTarget = protectModelFileWrite(targetPath);
-
-          // Write the restored file (atomic via .tmp -> rename)
-          const restoredContent = JSON.stringify(backupFile.content, null, 2);
-          const tmp = safeTarget + '.tmp';
-          fs.writeFileSync(tmp, restoredContent, 'utf8');
-          fs.renameSync(tmp, safeTarget);
-
-          results.restored.push({
-            originalPath: backupFile.originalPath,
-            restoredPath: path.relative(modelsDir, safeTarget).replace(/\\/g, '/'),
-            reason: reason,
-            size: backupFile.size
-          });
-        }
-        
-      } catch (error) {
-        results.errors.push({
-          originalPath: backupFile.originalPath,
-          error: error.message
-        });
-      }
-    }
-
-    // Rebuild index after restore
-    if (results.restored.length > 0) {
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[restore] Index rebuild failed:', e.message); }
-    }
-
-    res.json({
-      success: true,
-      ...results,
-      summary: `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors`
-    });
-
-  console.log(`Restore completed: ${results.restored.length} restored, ${results.skipped.length} skipped, ${results.errors.length} errors`);
-  safeLog('Restore details:', results);
-
-  } catch (error) {
-    console.error('Restore error:', error);
-    res.status(500).json({ success: false, error: error.message });
+  const { backupData, strategy, collectionsStrategy } = req.body || {};
+  if (!backupData) {
+    return res.status(400).json({ success: false, error: 'No backup data provided' });
   }
+  let backup;
+  try {
+    backup = typeof backupData === 'string' ? JSON.parse(backupData) : backupData;
+  } catch (error) {
+    return res.status(400).json({ success: false, error: 'Invalid backup data format' });
+  }
+  if (!Array.isArray(backup.files)) {
+    return res.status(400).json({ success: false, error: 'Invalid backup structure' });
+  }
+  await runRestore(res, () => backupStore.recordsOf(backup), { strategy, collectionsStrategy });
+});
+
+// Backups carry pictures, so they are spooled to disk rather than held in
+// memory, and have no size limit unless MAX_BACKUP_BYTES is set
+const backupUpload = multer({
+  storage: multer.diskStorage({
+    destination: (req, file, done) => {
+      const dir = path.join(getBackupRoot(), '.uploads');
+      fs.mkdir(dir, { recursive: true }, (error) => done(error, dir));
+    },
+  }),
+  limits: process.env.MAX_BACKUP_BYTES ? { fileSize: parseInt(process.env.MAX_BACKUP_BYTES, 10) } : undefined,
 });
 
 // API endpoint to restore munchie.json files from uploaded backup file
-app.post('/api/restore-munchie-files/upload', upload.single('backupFile'), async (req, res) => {
+app.post('/api/restore-munchie-files/upload', backupUpload.single('backupFile'), async (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ success: false, error: 'No backup file provided' });
+  }
   try {
-    if (!req.file) {
-      return res.status(400).json({ success: false, error: 'No backup file provided' });
-    }
-
-  const { strategy = 'hash-match', collectionsStrategy = 'merge' } = req.body;
-    let backupData;
-
-    // Check if file is gzipped
-    if (req.file.originalname.endsWith('.gz')) {
-      try {
-        const decompressed = zlib.gunzipSync(req.file.buffer);
-        backupData = decompressed.toString('utf8');
-      } catch (error) {
-        return res.status(400).json({ success: false, error: 'Failed to decompress backup file' });
-      }
-    } else {
-      backupData = req.file.buffer.toString('utf8');
-    }
-
-    let backup;
-    try {
-      backup = JSON.parse(backupData);
-    } catch (error) {
-      return res.status(400).json({ success: false, error: 'Invalid backup file format' });
-    }
-
-    if (!backup.files || !Array.isArray(backup.files)) {
-      return res.status(400).json({ success: false, error: 'Invalid backup structure' });
-    }
-
-    // Use the same restore logic as the JSON endpoint
-    const modelsDir = getAbsoluteModelsPath();
-    const results = {
-      restored: [],
-      skipped: [],
-      errors: [],
-      strategy: strategy,
-      collections: { restored: 0, skipped: 0, strategy: collectionsStrategy }
-    };
-
-    // Create a map of existing 3MF files by their hashes for hash-based matching
-    const { computeMD5 } = require('./dist-backend/utils/threeMFToJson');
-    const existingFiles = new Map(); // hash -> { munchieJsonPath, threeMFPath, currentHash }
-    
-    function mapExistingFiles(dir) {
-      try {
-        const entries = fs.readdirSync(dir, { withFileTypes: true });
-        for (const entry of entries) {
-          const fullPath = path.join(dir, entry.name);
-          if (entry.isDirectory()) {
-            mapExistingFiles(fullPath);
-          } else if (entry.name.endsWith('.3mf')) {
-            try {
-              const currentHash = computeMD5(fullPath);
-              const relativePath = path.relative(modelsDir, fullPath);
-              const munchieJsonPath = fullPath.replace(/\.3mf$/i, '-munchie.json');
-              // Always map regardless of whether the munchie.json exists so restore
-              // can recreate deleted sidecars by matching the model file.
-              existingFiles.set(currentHash, {
-                munchieJsonPath: munchieJsonPath,
-                threeMFPath: fullPath,
-                relativeMunchieJsonPath: relativePath.replace(/\.3mf$/i, '-munchie.json').replace(/\\/g, '/'),
-                currentHash: currentHash
-              });
-            } catch (error) {
-              console.error(`Error processing 3MF file ${fullPath}:`, error);
-            }
-          } else if (entry.name.endsWith('.stl') || entry.name.endsWith('.STL')) {
-            try {
-              const currentHash = computeMD5(fullPath);
-              const relativePath = path.relative(modelsDir, fullPath);
-              const munchieJsonPath = fullPath.replace(/\.stl$/i, '-stl-munchie.json');
-              existingFiles.set(currentHash, {
-                munchieJsonPath: munchieJsonPath,
-                threeMFPath: fullPath,
-                relativeMunchieJsonPath: relativePath.replace(/\.stl$/i, '-stl-munchie.json').replace(/\\/g, '/'),
-                currentHash: currentHash
-              });
-            } catch (error) {
-              console.error(`Error processing STL file ${fullPath}:`, error);
-            }
-          }
-        }
-      } catch (error) {
-        console.error(`Error scanning directory ${dir}:`, error);
-      }
-    }
-
-    mapExistingFiles(modelsDir);
-
-    // Restore collections first (optional)
-    try {
-      if (backup.collections && Array.isArray(backup.collections)) {
-        const existing = loadCollections();
-        let next = [];
-        if (collectionsStrategy === 'replace') {
-          next = backup.collections;
-        } else {
-          const byId = new Map(existing.map(c => [c && c.id, c]).filter(([k]) => typeof k === 'string' && k));
-          for (const c of backup.collections) {
-            if (c && typeof c.id === 'string' && c.id) {
-              byId.set(c.id, c);
-            } else {
-              const assigned = { ...c, id: makeId() };
-              next.push(assigned);
-            }
-          }
-          next = [...new Set(next.concat(Array.from(byId.values()).filter(Boolean)))];
-        }
-        if (!Array.isArray(next)) next = [];
-        if (saveCollections(next)) {
-          results.collections.restored = Array.isArray(next) ? next.length : 0;
-        } else {
-          results.collections.skipped = Array.isArray(backup.collections) ? backup.collections.length : 0;
-        }
-      }
-    } catch (e) {
-      console.warn('Failed to restore collections from uploaded backup:', e && e.message ? e.message : e);
-      results.errors.push({ originalPath: 'collections.json', error: 'Failed to restore collections: ' + (e && e.message ? e.message : e) });
-    }
-
-    // Process each file in the backup
-    for (const backupFile of backup.files) {
-      try {
-        let targetPath;
-        let shouldRestore = false;
-        let reason = '';
-
-        if (strategy === 'hash-match' && backupFile.hash) {
-          // Try to match by 3MF file hash first
-          const existing = existingFiles.get(backupFile.hash);
-          if (existing) {
-            targetPath = existing.munchieJsonPath;
-            shouldRestore = true;
-            reason = `Hash match: ${backupFile.hash.substring(0, 8)}... -> ${path.basename(existing.threeMFPath)}`;
-          } else {
-            // If no hash match, try original path — check the model file exists even
-            // if the munchie.json sidecar was deleted.
-            const originalPath = path.join(modelsDir, backupFile.originalPath);
-            const modelPath = originalPath.replace(/-stl-munchie\.json$/i, '.stl').replace(/-munchie\.json$/i, '.3mf');
-            if (fs.existsSync(originalPath) || fs.existsSync(modelPath)) {
-              targetPath = originalPath;
-              shouldRestore = true;
-              reason = 'Path match (no hash match found)';
-            } else {
-              results.skipped.push({
-                originalPath: backupFile.originalPath,
-                reason: 'No matching file found (hash or path)'
-              });
-              continue;
-            }
-          }
-        } else if (strategy === 'path-match') {
-          // Match by original path — check the model file exists even if the munchie.json
-          // sidecar was deleted.
-          const originalPath = path.join(modelsDir, backupFile.originalPath);
-          const modelPath = originalPath.replace(/-stl-munchie\.json$/i, '.stl').replace(/-munchie\.json$/i, '.3mf');
-          if (fs.existsSync(originalPath) || fs.existsSync(modelPath)) {
-            targetPath = originalPath;
-            shouldRestore = true;
-            reason = 'Path match';
-          } else {
-            results.skipped.push({
-              originalPath: backupFile.originalPath,
-              reason: 'Original path not found'
-            });
-            continue;
-          }
-        } else {
-          // Force restore to original path (create if necessary)
-          targetPath = path.join(modelsDir, backupFile.originalPath);
-          
-          // Create directory if it doesn't exist
-          const dir = path.dirname(targetPath);
-          if (!fs.existsSync(dir)) {
-            fs.mkdirSync(dir, { recursive: true });
-          }
-          
-          shouldRestore = true;
-          reason = 'Force restore to original path';
-        }
-
-        if (shouldRestore) {
-          // Protect against accidentally writing to .3mf/.stl files by remapping
-          // any model file path to its corresponding munchie JSON file.
-          const safeTarget = protectModelFileWrite(targetPath);
-
-          // Write the restored file atomically
-          const restoredContent = JSON.stringify(backupFile.content, null, 2);
-          const tmp = safeTarget + '.tmp';
-          fs.writeFileSync(tmp, restoredContent, 'utf8');
-          fs.renameSync(tmp, safeTarget);
-
-          results.restored.push({
-            originalPath: backupFile.originalPath,
-            restoredPath: path.relative(modelsDir, safeTarget).replace(/\\/g, '/'),
-            reason: reason,
-            size: backupFile.size
-          });
-        }
-        
-      } catch (error) {
-        results.errors.push({
-          originalPath: backupFile.originalPath,
-          error: error.message
-        });
-      }
-    }
-
-    // Rebuild index after restore
-    if (results.restored.length > 0) {
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[restore-upload] Index rebuild failed:', e.message); }
-    }
-
-    res.json({
-      success: true,
-      ...results,
-      summary: `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors`
-    });
-
-  console.log(`File upload restore completed: ${results.restored.length} restored, ${results.skipped.length} skipped, ${results.errors.length} errors`);
-  safeLog('File upload restore details:', results);
-
-  } catch (error) {
-    console.error('File upload restore error:', error);
-    res.status(500).json({ success: false, error: error.message });
+    const { strategy, collectionsStrategy } = req.body;
+    await runRestore(res, () => backupStore.fileRecords(req.file.path), { strategy, collectionsStrategy });
+  } finally {
+    try { fs.unlinkSync(req.file.path); } catch (e) { console.warn('[restore-upload] Could not remove the upload:', e.message); }
   }
 });
 
@@ -3609,34 +3221,56 @@ app.post('/api/rebuild-index', (req, res) => {
   }
 });
 
-// API endpoint to migrate inline base64 images to .munchie_media/ directory
-app.post('/api/migrate-images', async (req, res) => {
+// --- v1 -> v2 image migration (see server-utils/migration.js) ---
+
+const migrationPaths = () => ({
+  modelsRoot: getAbsoluteModelsPath(),
+  backupRoot: getBackupRoot(),
+  collectionsFile: collectionsFilePath,
+});
+
+function sendMigrationError(res, error) {
+  console.error('[migration]', error.message);
+  res.status(error.status || 500).json({ success: false, error: error.message, ...error.details });
+}
+
+// What a migration would do; changes nothing
+app.get('/api/migration/dry-run', async (req, res) => {
   try {
-    const modelsRoot = getAbsoluteModelsPath();
-    const allPaths = modelIndex.getAllMunchieJsonPaths();
-
-    let migrated = 0, skipped = 0, errors = 0;
-    const errorList = [];
-
-    for (const jsonPath of allPaths) {
-      const result = imageExtractor.extractImages(jsonPath, modelsRoot);
-      if (result.migrated) migrated++;
-      if (result.skipped) skipped++;
-      if (result.error) {
-        errors++;
-        errorList.push({ path: path.basename(jsonPath), error: result.error });
-      }
-    }
-
-    // Rebuild index so thumbnailUrls reflect v2 media paths
-    if (migrated > 0) {
-      try { modelIndex.buildIndex(modelsRoot); } catch (e) { console.warn('[migrate-images] Index rebuild failed:', e.message); }
-    }
-
-    res.json({ success: true, migrated, skipped, errors, errorList: errorList.slice(0, 20) });
+    res.json({ success: true, report: await migration.dryRun(migrationPaths()) });
   } catch (e) {
-    console.error('[migrate-images] Error:', e.message);
-    res.status(500).json({ success: false, error: e.message });
+    sendMigrationError(res, e);
+  }
+});
+
+// Snapshot, then convert in the background. Poll /api/migration/status.
+app.post('/api/migration/start', async (req, res) => {
+  if (!req.body || req.body.confirm !== true) {
+    return res.status(400).json({ success: false, error: 'Send { "confirm": true } after reviewing /api/migration/dry-run' });
+  }
+  try {
+    const { started, job, report } = await migration.start(migrationPaths());
+    res.status(started ? 202 : 200).json({ success: true, started, job, report });
+  } catch (e) {
+    sendMigrationError(res, e);
+  }
+});
+
+app.get('/api/migration/status', (req, res) => {
+  try {
+    res.json({ success: true, ...migration.status(migrationPaths()) });
+  } catch (e) {
+    sendMigrationError(res, e);
+  }
+});
+
+// Put the converted sidecars back as they were
+app.post('/api/migration/rollback', async (req, res) => {
+  try {
+    const result = await migration.rollback(migrationPaths());
+    res.json({ success: result.errors.length === 0, ...result });
+  } catch (e) {
+    sendMigrationError(res, e);
   }
 });
 

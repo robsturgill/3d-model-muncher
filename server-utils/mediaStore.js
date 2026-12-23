@@ -126,26 +126,24 @@ function referencesIn(file, nextCache) {
 }
 
 /**
- * Delete those of `candidates` that nothing on disk refers to any more.
- * Call it after the change that dropped the references has been written.
+ * Those of `candidates` that exist and that nothing on disk refers to.
  *
  * Every sidecar is checked, including ones the model list skips. If any of them
- * cannot be read, nothing is deleted: a leftover file is harmless, a missing
+ * cannot be read, the answer is "none": a leftover file is harmless, a missing
  * one is not.
  *
  * @param {Iterable<string>} candidates - media file names
  * @param {string} modelsRoot
  * @param {string[]} [otherJsonFiles] - further files that may refer to media
- * @returns {string[]} the deleted names
+ * @returns {string[]}
  */
-function removeUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
+function findUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
   const unused = new Set([...candidates].map(toMediaName).filter(Boolean));
   const mediaDir = getMediaDir(modelsRoot);
   for (const name of unused) {
     if (!fs.existsSync(path.join(mediaDir, name))) unused.delete(name);
   }
   if (unused.size === 0) return [];
-
   const nextCache = new Map();
   try {
     const keep = (file) => {
@@ -171,8 +169,18 @@ function removeUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
   }
   referenceCache = nextCache;
 
+  return [...unused];
+}
+
+/**
+ * Delete those of `candidates` that nothing on disk refers to any more.
+ * Call it after the change that dropped the references has been written.
+ * @returns {string[]} the deleted names
+ */
+function removeUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
+  const mediaDir = getMediaDir(modelsRoot);
   const removed = [];
-  for (const name of unused) {
+  for (const name of findUnreferenced(candidates, modelsRoot, otherJsonFiles)) {
     try {
       fs.unlinkSync(path.join(mediaDir, name));
       removed.push(name);
@@ -190,5 +198,6 @@ module.exports = {
   storeDataUrl,
   toMediaName,
   mediaReferences,
+  findUnreferenced,
   removeUnreferenced,
 };

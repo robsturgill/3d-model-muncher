@@ -8,10 +8,10 @@
  * URL, so both kinds of value can appear in one v2 sidecar.
  *
  * Sidecars the app creates or regenerates are v2, with or without images.
- * Older ones become v2 when they are saved with images, or migrated.
+ * Older ones become v2 when they are saved with images, or migrated
+ * (see migration.js).
  */
 
-const fs = require('fs');
 const mediaStore = require('./mediaStore');
 
 const { MEDIA_URL_PREFIX, getMediaDir } = mediaStore;
@@ -79,34 +79,6 @@ function externalizeImages(model, modelsRoot) {
 }
 
 /**
- * Migrate one munchie.json to v2 on disk. Idempotent.
- *
- * @param {string} munchieJsonPath - absolute path to the munchie.json file
- * @param {string} modelsRoot - absolute path to the models root directory
- * @returns {{ migrated: boolean, skipped: boolean, error: string|null }}
- *   `error` can be set together with `migrated` when only some images were bad
- */
-function extractImages(munchieJsonPath, modelsRoot) {
-  try {
-    const raw = fs.readFileSync(munchieJsonPath, 'utf8');
-    if (!raw || raw.trim().length === 0) return { migrated: false, skipped: true, error: null };
-
-    const model = JSON.parse(raw);
-    const { extracted, invalid } = externalizeImages(model, modelsRoot);
-    const error = invalid > 0 ? `${invalid} image(s) could not be extracted and were left inline` : null;
-    if (extracted === 0) return { migrated: false, skipped: !error, error };
-
-    const tmp = munchieJsonPath + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(model, null, 2), 'utf8');
-    fs.renameSync(tmp, munchieJsonPath);
-
-    return { migrated: true, skipped: false, error };
-  } catch (e) {
-    return { migrated: false, skipped: false, error: e.message };
-  }
-}
-
-/**
  * Convert a v2 munchie.json model's image references (filenames) to
  * /api/media/ URLs so the frontend can render them without knowing about
  * imageVersion. Returns a new object — does not mutate the input.
@@ -141,6 +113,5 @@ function translateV2ToUrls(model) {
 module.exports = {
   getMediaDir,
   externalizeImages,
-  extractImages,
   translateV2ToUrls,
 };
