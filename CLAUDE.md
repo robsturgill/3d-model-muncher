@@ -150,7 +150,7 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 
 ### Collections and Groups
 
-- A **collection** is global: it appears in the sidebar's Collection filter, hides its members from the main grid via the `hidden` flag on each munchie sidecar, and owns a category, tags, and cover images.
+- A **collection** is global: it appears in the sidebar's Collection filter, keeps its members out of the main grid by computed membership (`inCollection`, from `collections.json` via `collectionStore.membership()`; never stored in sidecars; the sidecar `hidden` flag means manual hiding only; `server-utils/hiddenUpgrade.js` records once, without changing any sidecar, which members carry a legacy `hidden: true`; nothing is ever auto-un-hidden), and owns a category, tags, and cover images.
 - A **group** is nested inside one collection and is presentational only (name + description). A model may belong to at most one group per collection.
 - **`modelIds` is authoritative.** `POST /api/collections` rejects a `groups` array referencing a model that is not in `modelIds` (400) rather than adding it. Omitting `groups` prunes group membership to match `modelIds`; omitting `modelIds` preserves the stored membership.
 - Empty groups are retained so a group that loses its last member keeps its name; the UI renders them with an empty state.

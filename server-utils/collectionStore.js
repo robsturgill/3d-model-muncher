@@ -122,37 +122,57 @@ function resolveFile(env = process.env, cwd = process.cwd()) {
   return path.join(cwd, 'data', env.NODE_ENV === 'test' ? 'collections.test.json' : 'collections.json');
 }
 
-const idsIn = (collections) => new Set(collections.flatMap((c) =>
-  (Array.isArray(c.modelIds) ? c.modelIds.filter((id) => typeof id === 'string' && id) : [])));
+// modelId -> Set of the ids of the collections it is in. Computed from
+// collections.json only; nothing about membership is stored in model sidecars.
+const membershipOf = (collections) => {
+  const map = new Map();
+  for (const c of collections) {
+    if (!c || !Array.isArray(c.modelIds)) continue;
+    for (const id of c.modelIds) {
+      if (typeof id !== 'string' || !id) continue;
+      if (!map.has(id)) map.set(id, new Set());
+      map.get(id).add(c.id);
+    }
+  }
+  return map;
+};
 
-let cache = { file: null, signature: null, ids: new Set() };
+let cache = { file: null, signature: null, map: new Map(), ids: null };
 
 /**
- * The ids of every model that is in some collection. Re-read only when the file
- * changes. While the file is unreadable this answers with what was last known,
- * or with the newest readable backup, so that listing models keeps working.
+ * Which collections each model is in: Map<modelId, Set<collectionId>>. Rebuilt
+ * only when the file changes. While the file is unreadable this answers with
+ * what was last known, or with the newest readable backup, so that listing
+ * models keeps working.
  */
-function memberIds(file) {
+function membership(file) {
   let signature = 'missing';
   try {
     const { mtimeMs, size, ino } = fs.statSync(file);
     signature = `${mtimeMs}:${size}:${ino}`;
   } catch { /* read() tells a missing file from an unreadable one */ }
-  if (cache.file === file && cache.signature === signature) return cache.ids;
+  if (cache.file === file && cache.signature === signature) return cache.map;
 
-  let ids;
+  let map;
   try {
-    ids = idsIn(read(file));
+    map = membershipOf(read(file));
   } catch (e) {
     console.error('[collections]', e.message);
-    ids = cache.file === file ? cache.ids : null;
-    for (const backup of ids ? [] : backupFiles(file)) {
-      try { ids = idsIn(parse(fs.readFileSync(backup, 'utf8'))); break; } catch { /* try an older one */ }
+    map = cache.file === file ? cache.map : null;
+    for (const backup of map ? [] : backupFiles(file)) {
+      try { map = membershipOf(parse(fs.readFileSync(backup, 'utf8'))); break; } catch { /* try an older one */ }
     }
-    ids = ids || new Set();
+    map = map || new Map();
   }
-  cache = { file, signature, ids };
-  return ids;
+  cache = { file, signature, map, ids: null };
+  return map;
+}
+
+/** The ids of every model that is in some collection. */
+function memberIds(file) {
+  const map = membership(file);
+  if (!cache.ids || cache.map !== map) cache.ids = new Set(map.keys());
+  return cache.ids;
 }
 
 module.exports = {
@@ -163,6 +183,7 @@ module.exports = {
   read,
   load,
   write,
+  membership,
   memberIds,
   backupFiles,
   preUpgradeName,

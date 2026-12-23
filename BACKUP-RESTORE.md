@@ -26,7 +26,7 @@ Back up and restore your model metadata (tags, notes, print status, etc.): every
 
 Restored collections are checked first. Small faults are repaired (duplicate ids, group members that are not in the collection); entries that are not collections are skipped and listed in the result, and if none is usable your collections are left as they are. A damaged `collections.json` is never written over: repair it or copy `collections.json.bak` over it, then restore again.
 
-Backups made before collection membership stopped using the "hidden" flag have that flag cleared on restored models that are in a collection. Newer backups are restored exactly, so members you hid by hand stay hidden.
+Restoring never changes the "hidden" flag of a model: it comes back exactly as the backup holds it. Backups made before collection membership was computed may hold `hidden: true` on collection members; those stay hidden until you un-hide them (after removing them from their collections).
 
 ## What a Restore Does
 

@@ -3,7 +3,6 @@ import request from 'supertest';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
-import zlib from 'zlib';
 import { createTempModelsDir, setServerModelDir, writeJson } from './helpers';
 
 // server.js reads COLLECTIONS_FILE once at load, so this suite gets its own.
@@ -89,9 +88,39 @@ describe('hidden by hand versus in a collection', () => {
     expect(['a', 'b'].map(id => fs.readFileSync(sidecarPath(id), 'utf8'))).toEqual(before);
   });
 
+  it('shows a model again when it leaves a collection, unless it was hidden by hand', async () => {
+    await hide('b');
+    const { body } = await save({ name: 'Set', modelIds: ['a', 'b', 'c'] });
+    expect(await grid()).toEqual([]);
+    await save({ id: body.collection.id, name: 'Set', modelIds: ['a'] });
+    expect(await grid()).toEqual(['c']);
+    await save({ id: body.collection.id, name: 'Set', modelIds: [] });
+    expect(await grid()).toEqual(['a', 'c']);
+  });
+
   it('does not store the list-only inCollection flag', async () => {
     await request(app).post('/api/save-model').send({ id: 'a', notes: 'x', inCollection: true });
     expect(readSidecar('a')).not.toHaveProperty('inCollection');
+  });
+});
+
+describe('collection writes never touch sidecars', () => {
+  it('leaves every sidecar byte-identical through create, update and delete', async () => {
+    for (const id of ['a', 'b', 'c', 'd']) seed(id, id === 'd' ? { hidden: true } : {});
+    await reindex();
+    const snapshot = () => Object.fromEntries(['a', 'b', 'c', 'd'].map(id => {
+      const file = sidecarPath(id);
+      return [id, fs.readFileSync(file, 'utf8') + fs.statSync(file).mtimeMs];
+    }));
+    const before = snapshot();
+    const { body } = await save({ name: 'Set', modelIds: ['a', 'd'] });
+    expect(snapshot()).toEqual(before);
+    await save({ id: body.collection.id, name: 'Set', modelIds: ['b'] });
+    expect(snapshot()).toEqual(before);
+    await save({ id: body.collection.id, name: 'Set', modelIds: [] });
+    expect(snapshot()).toEqual(before);
+    await remove(body.collection.id);
+    expect(snapshot()).toEqual(before);
   });
 });
 
@@ -103,61 +132,75 @@ describe('upgrading a library in which collections wrote hidden=true', () => {
     writeCollections([{ id: 'col-1', name: 'Set', modelIds: ['member', 'plain'] }]);
     await reindex();
   });
+  const markerFile = () => path.join(tmp.root, MARKER);
 
-  it('clears the flag on members only, and nothing becomes visible', async () => {
+  it('changes no sidecar and un-hides nothing', async () => {
+    const before = ['member', 'manual', 'plain'].map(id => fs.readFileSync(sidecarPath(id), 'utf8'));
     expect(await grid()).toEqual([]);
-    expect(readSidecar('member')).toMatchObject({ hidden: false, lastModified: '2026-01-01T00:00:00.000Z' });
+    expect(['member', 'manual', 'plain'].map(id => fs.readFileSync(sidecarPath(id), 'utf8'))).toEqual(before);
+    expect(readSidecar('member').hidden).toBe(true);
     expect(readSidecar('manual').hidden).toBe(true);
-    const marker = JSON.parse(fs.readFileSync(path.join(tmp.root, MARKER), 'utf8'));
-    expect(marker.cleared).toEqual([{ path: 'member-stl-munchie.json', id: 'member' }]);
-    expect(marker.pending).toEqual([]);
   });
 
-  it('runs before the first collection change, so removing a member shows it as before', async () => {
+  it('records the members that carry the flag, and only those', async () => {
+    await list();
+    const marker = JSON.parse(fs.readFileSync(markerFile(), 'utf8'));
+    expect(marker.keptHidden).toEqual([{ path: 'member-stl-munchie.json', id: 'member' }]);
+  });
+
+  it('keeps a member that may have been hidden by hand hidden after it leaves the collection', async () => {
     await save({ id: 'col-1', name: 'Set', modelIds: ['plain'] });
+    expect(await grid()).toEqual([]);
+    expect(readSidecar('member').hidden).toBe(true);
+    // the user un-hides it themselves
+    await hide('member', false);
     expect(await grid()).toEqual(['member']);
   });
 
-  it('runs once: a member hidden by hand afterwards stays hidden', async () => {
+  it('is idempotent: a second run changes nothing and does not rewrite the marker', async () => {
     await list();
-    await hide('member');
-    // as after a restart, or with another library in between
+    const markerBefore = fs.readFileSync(markerFile(), 'utf8');
+    const sidecarsBefore = ['member', 'manual', 'plain'].map(id => fs.readFileSync(sidecarPath(id), 'utf8'));
+    // after a restart, or with another library in between
     const other = createTempModelsDir();
     setServerModelDir(other.root);
     await list();
     setServerModelDir(tmp.root);
     await list();
-    expect(readSidecar('member').hidden).toBe(true);
+    await reindex();
+    await list();
+    expect(fs.readFileSync(markerFile(), 'utf8')).toBe(markerBefore);
+    expect(['member', 'manual', 'plain'].map(id => fs.readFileSync(sidecarPath(id), 'utf8'))).toEqual(sidecarsBefore);
     other.cleanup();
+  });
+
+  it('runs once: a member hidden by hand afterwards is not listed or changed', async () => {
+    await list();
+    await hide('plain');
+    await list();
+    expect(JSON.parse(fs.readFileSync(markerFile(), 'utf8')).keptHidden.map((m: any) => m.id)).toEqual(['member']);
+    expect(readSidecar('plain').hidden).toBe(true);
   });
 
   it('waits while collections.json is damaged', async () => {
     fs.writeFileSync(collectionsFile, '[{');
     await list();
-    expect(fs.existsSync(path.join(tmp.root, MARKER))).toBe(false);
+    expect(fs.existsSync(markerFile())).toBe(false);
     expect(readSidecar('member').hidden).toBe(true);
     writeCollections([{ id: 'col-1', name: 'Set', modelIds: ['member'] }]);
     await list();
-    expect(readSidecar('member').hidden).toBe(false);
+    expect(fs.existsSync(markerFile())).toBe(true);
+    expect(readSidecar('member').hidden).toBe(true);
   });
 });
 
 describe('restoring a backup', () => {
   const restore = (backupData: any) =>
     request(app).post('/api/restore-munchie-files').send({ backupData, strategy: 'force', collectionsStrategy: 'replace' });
-  const takeBackup = async () => {
-    const res = await request(app).post('/api/backup-munchie-files').send({})
-      .buffer(true).parse((r, done) => {
-        const chunks: Buffer[] = [];
-        r.on('data', (c: Buffer) => chunks.push(c));
-        r.on('end', () => done(null, Buffer.concat(chunks)));
-      });
-    return JSON.parse(zlib.gunzipSync(res.body).toString('utf8'));
-  };
   const file = (id: string, extra: Record<string, unknown>) =>
     ({ originalPath: `${id}-stl-munchie.json`, content: { id, name: id, tags: [], ...extra } });
 
-  it('from before this change clears the flag on restored members only', async () => {
+  it('keeps hidden exactly as the backup has it, members included', async () => {
     seed('member');
     seed('manual');
     await reindex();
@@ -167,26 +210,8 @@ describe('restoring a backup', () => {
       collections: [{ id: 'col-1', name: 'Set', modelIds: ['member'] }],
     });
     expect(res.body.success).toBe(true);
-    expect(readSidecar('member').hidden).toBe(false);
+    expect(readSidecar('member').hidden).toBe(true);
     expect(readSidecar('manual').hidden).toBe(true);
     expect(await grid()).toEqual([]);
-  });
-
-  it('made by this version keeps members that were hidden by hand', async () => {
-    seed('a');
-    await reindex();
-    await save({ name: 'Set', modelIds: ['a'] });
-    await hide('a');
-    const backup = await takeBackup();
-    expect(backup.hiddenIsManual).toBe(true);
-
-    // into an empty library, which has never been upgraded
-    tmp.cleanup();
-    tmp = createTempModelsDir();
-    setServerModelDir(tmp.root);
-    fs.writeFileSync(path.join(tmp.root, 'a.stl'), 'solid a');
-    await restore(backup);
-    await list();
-    expect(readSidecar('a').hidden).toBe(true);
   });
 });

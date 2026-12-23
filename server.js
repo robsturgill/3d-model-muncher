@@ -331,18 +331,6 @@ function ensureModelIndex() {
   upgradeLibrary();
 }
 
-// Clear a `hidden` flag written by a collection: only on a model that is still a
-// member, which therefore stays out of the grid. Returns the id if it did.
-function clearCollectionHidden(jsonPath, members) {
-  const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-  const id = modelIndex.resolveId(jsonPath, data.id);
-  if (data.hidden !== true || !members.has(id)) return null;
-  data.hidden = false;
-  data.id = id;
-  modelIndex.refresh(writeSidecar(jsonPath, data));
-  return id;
-}
-
 let upgradedRoot = null;
 
 // See server-utils/hiddenUpgrade.js. Must run before any collection is written.
@@ -363,11 +351,7 @@ function upgradeLibrary() {
     console.error('[collections] Pictures stay inline:', e.message);
   }
   try {
-    hiddenUpgrade.run({
-      root,
-      candidates: () => modelIndex.getHidden().filter(m => members.has(m.id)).map(m => m.jsonPath),
-      clear: (jsonPath) => clearCollectionHidden(jsonPath, members),
-    });
+    hiddenUpgrade.run({ root, candidates: () => modelIndex.getHidden().filter(m => members.has(m.id)) });
   } catch (e) {
     console.error('[hidden-upgrade] Not run:', e.message);
   }
@@ -3014,7 +2998,6 @@ app.post('/api/backup-munchie-files', async (req, res) => {
       `attachment; filename="munchie-backup-${timestamp.replace(/[:.]/g, '-').slice(0, 19)}.gz"`);
     ensureModelIndex();
     const summary = await backupStore.createBackup({
-      hiddenIsManual: hiddenUpgrade.isDone(path.resolve(modelsDir)),
       modelsRoot: modelsDir,
       collectionsFile: collectionsFilePath,
       backupRoot: getBackupRoot(),
@@ -3118,30 +3101,6 @@ function restoreCollections(incoming, strategy, errors) {
   return counts;
 }
 
-// A backup from before membership was computed holds hidden=true on collection
-// members; give those sidecars the same treatment as the one-time upgrade.
-function applyRestoredHidden(root, results, hiddenIsManual) {
-  let members;
-  try {
-    members = new Set(loadCollections().flatMap(c => uniqueStringArray(c.modelIds)));
-  } catch {
-    return;
-  }
-  for (const { restoredPath } of hiddenIsManual ? [] : results.restored) {
-    try {
-      clearCollectionHidden(path.join(root, restoredPath), members);
-    } catch (e) {
-      results.errors.push({ originalPath: restoredPath, error: `Restored, but still marked hidden: ${e.message}` });
-    }
-  }
-  // What was just restored needs no further upgrade, also into an empty library
-  try {
-    hiddenUpgrade.run({ root, candidates: () => [], clear: () => null });
-  } catch (e) {
-    console.warn('[restore] Could not record the upgrade:', e.message);
-  }
-}
-
 /** `open` returns the backup's records; restore reads them twice. */
 async function runRestore(res, open, { strategy = 'hash-match', collectionsStrategy = 'merge' }) {
   const release = migration.acquire('restore');
@@ -3165,9 +3124,6 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
       // Also after a failure: some sidecars may already have been replaced
       try { await modelIndex.sync(modelsDir); } catch (e) { console.warn('[restore] Index update failed:', e.message); }
     }
-    const { hiddenIsManual, ...restored } = results;
-    results = restored;
-    applyRestoredHidden(path.resolve(modelsDir), results, hiddenIsManual);
     if (results.collections?.restored > 0) {
       // Say which restored members have no model here
       const unresolved = await recordMembers(uniqueStringArray(loadCollections().flatMap(c => c.modelIds || [])));

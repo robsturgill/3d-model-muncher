@@ -1,17 +1,22 @@
 /**
- * One-time upgrade of libraries made when collections wrote `hidden: true` into
- * the sidecars of their members. Membership is now worked out from
- * collections.json, and `hidden` means only "hidden by hand".
+ * One-time bookkeeping for libraries made when collections wrote `hidden: true`
+ * into the sidecars of their members. Membership is now computed from
+ * collections.json (see `inCollection` in server.js), and `hidden` means only
+ * "hidden by hand".
  *
- * The two kinds of flag look the same, so only this rule is safe:
- *   - hidden and in a collection: the flag is taken to be the collection's and
- *     is cleared. The model stays out of the grid because it is a member.
+ * The two kinds of flag look the same, so nothing is ever un-hidden and no
+ * sidecar is written:
+ *   - hidden and in a collection: the model is out of the grid because it is a
+ *     member. The sidecar keeps `hidden: true`, since it may also be a manual
+ *     hide. It is only listed in the marker.
  *   - hidden and in no collection: left alone.
- * No model becomes visible by upgrading.
  *
- * `<models>/.munchie-hidden-upgrade.json` records that the upgrade ran and which
- * sidecars it changed. Without it a later start would clear flags the user has
- * set on members since.
+ * Known ambiguity: a model that was both hidden by hand and in a collection, or
+ * that only carries a leftover flag from a collection, returns to the grid only
+ * when the user removes it from its collections AND un-hides it.
+ *
+ * `<models>/.munchie-hidden-upgrade.json` records that this ran and which members
+ * carried the flag, so it runs once and the upgrade can be audited.
  */
 
 const fs = require('fs');
@@ -31,50 +36,34 @@ function readMarker(root) {
     throw e;
   }
   try {
-    const marker = JSON.parse(raw);
-    return { ...marker, cleared: marker.cleared || [], pending: marker.pending || [] };
+    return JSON.parse(raw);
   } catch {
-    return { cleared: [], pending: [] }; // damaged, but it did run: change nothing more
+    return {}; // damaged, but it did run: do not run again
   }
 }
 
 const isDone = (root) => fs.existsSync(markerPath(root));
 
 /**
- * Run the upgrade, or finish the sidecars it could not write last time.
+ * Record the members that carry `hidden: true`, once. Writes nothing but the marker.
  * @param {object} options
  * @param {string} options.root - models folder
- * @param {() => string[]} options.candidates - sidecars that are hidden and in a collection
- * @param {(file: string) => string | null} options.clear - clear one flag; returns the model id
+ * @param {() => Array<{id: string, jsonPath: string}>} options.candidates - hidden models that are in a collection
+ * @returns {object | null} the marker written, or null when it had run before
  */
-function run({ root, candidates, clear }) {
-  let marker = readMarker(root);
-  if (marker && marker.pending.length === 0) return;
+function run({ root, candidates }) {
+  if (isDone(root)) return null;
   const relative = (file) => path.relative(root, file).replace(/\\/g, '/');
-  const save = () => writeFileAtomic(markerPath(root), JSON.stringify(marker, null, 2));
-  if (!marker) {
-    marker = { version: 1, upgradedAt: new Date().toISOString(), cleared: [], pending: candidates().map(relative) };
-  }
-  save(); // before the first change, so an interrupted run is finished, not repeated
-
-  const failed = [];
-  for (const file of marker.pending) {
-    try {
-      const id = clear(path.join(root, file));
-      if (id) marker.cleared.push({ path: file, id });
-    } catch (e) {
-      if (e.code !== 'ENOENT') {
-        console.warn(`[hidden-upgrade] Could not update ${file}:`, e.message);
-        failed.push(file);
-      }
-    }
-  }
-  marker.pending = failed;
-  save();
-  if (marker.cleared.length > 0) {
-    console.log(`[hidden-upgrade] ${marker.cleared.length} collection member(s) no longer carry hidden=true; ` +
-      `they stay out of the grid as members. Listed in ${MARKER_NAME}.`);
-  }
+  const marker = {
+    version: 2,
+    upgradedAt: new Date().toISOString(),
+    // Members whose sidecar says hidden=true; left as they were
+    keptHidden: candidates().map(({ id, jsonPath }) => ({ path: relative(jsonPath), id })),
+  };
+  writeFileAtomic(markerPath(root), JSON.stringify(marker, null, 2));
+  console.log(`[hidden-upgrade] ${marker.keptHidden.length} collection member(s) carry hidden=true in their sidecar; ` +
+    `left unchanged (they may have been hidden by hand). No sidecar was modified. Listed in ${MARKER_NAME}.`);
+  return marker;
 }
 
 module.exports = { MARKER_NAME, isDone, readMarker, run };

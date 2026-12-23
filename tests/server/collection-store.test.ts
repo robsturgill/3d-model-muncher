@@ -139,3 +139,21 @@ describe('writing', () => {
     expect(fs.readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 });
+
+describe('collectionStore.membership', () => {
+  it('maps each model to the collections it is in, and follows changes to the file', () => {
+    store.write(file, [
+      { id: 'c1', name: 'One', modelIds: ['a', 'b'] },
+      { id: 'c2', name: 'Two', modelIds: ['b', '', 7 as any] },
+    ]);
+    const map = store.membership(file);
+    expect([...map.keys()].sort()).toEqual(['a', 'b']);
+    expect([...map.get('a')]).toEqual(['c1']);
+    expect([...map.get('b')].sort()).toEqual(['c1', 'c2']);
+    expect([...store.memberIds(file)].sort()).toEqual(['a', 'b']);
+
+    store.write(file, [{ id: 'c2', name: 'Two', modelIds: ['b'] }]);
+    expect([...store.memberIds(file)]).toEqual(['b']);
+    expect([...store.membership(file).get('b')]).toEqual(['c2']);
+  });
+});
