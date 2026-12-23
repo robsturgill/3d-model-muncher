@@ -355,9 +355,10 @@ function moveFile(source, target) {
 /**
  * @param {object} options
  * @param {() => AsyncIterable|Iterable} options.open - the backup's records; called twice
- * @param {(current: any[]|undefined, restored: any[]) => boolean} options.restoreCollections
+ * @param {(collections: any) => any[]} options.checkCollections - throws on anything not safe to store; returns what to restore
+ * @param {(restored: any[], errors: any[]) => object} options.restoreCollections - stores them; throws on failure
  */
-async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy, computeMD5, restoreCollections }) {
+async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy, computeMD5, checkCollections = (c) => c, restoreCollections }) {
   const root = path.resolve(modelsRoot);
   const mediaDir = mediaStore.getMediaDir(root);
   const yieldNow = makeYielder();
@@ -393,6 +394,20 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
 
     const plan = await planTargets(files, root, strategy, computeMD5);
 
+    // The collections are checked, and written, before any sidecar is touched: a
+    // backup with a fault in them, or a collections.json that cannot be replaced
+    // safely, changes nothing (the pictures written above are removed again below)
+    if (collections !== undefined && collections !== null) {
+      const checked = checkCollections(collections);
+      if (fs.existsSync(collectionsFile)) {
+        const previous = parseCollections(collectionsFile); // throws if damaged: never written over
+        writeFileAtomic(path.join(previousDir, 'collections.json'), fs.readFileSync(collectionsFile));
+        keepPrevious();
+        for (const name of mediaStore.mediaReferences(previous)) dropped.add(name);
+      }
+      results.collections = restoreCollections(renameMedia(checked, renamed), results.errors);
+    }
+
     // Pass 2: the sidecars
     let i = -1;
     for await (const record of open()) {
@@ -427,21 +442,6 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
       } catch (e) {
         results.errors.push({ originalPath, error: e.message });
       }
-    }
-
-    if (Array.isArray(collections)) {
-      try {
-        if (fs.existsSync(collectionsFile)) {
-          writeFileAtomic(path.join(previousDir, 'collections.json'), fs.readFileSync(collectionsFile));
-          keepPrevious();
-          for (const name of mediaStore.mediaReferences(parseCollections(collectionsFile))) dropped.add(name);
-        }
-      } catch (e) {
-        console.warn('[restore] Could not keep the previous collections.json:', e.message);
-      }
-      results.collections = restoreCollections(renameMedia(collections, renamed), results.errors);
-    } else if (collections !== undefined && collections !== null) {
-      results.errors.push({ originalPath: 'collections.json', error: 'The collections in this backup are not a list' });
     }
   } finally {
     // Leave no orphans: discard unused pictures this restore wrote, and move

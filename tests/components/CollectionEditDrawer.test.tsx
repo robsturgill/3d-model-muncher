@@ -110,4 +110,27 @@ describe('CollectionEditDrawer', () => {
     expect(body.modelIds).toEqual(['m2'])
     expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ modelIds: ['m2'] }))
   })
+
+  // The server accepts empty collections (create, update and restore), so the UI must too
+  it('removing every model sends an empty collection instead of blocking it', async () => {
+    const collection = { id: 'col-1', name: 'Office Picks', description: '', category: 'Organizers', tags: [], images: [], modelIds: ['m1', 'm2'] }
+    const { onSaved } = baseRender({ initialModelIds: ['m1', 'm2'], removalCollection: collection as any })
+    // @ts-ignore
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, collection: { ...collection, modelIds: [] } }) })
+    fireEvent.click(screen.getByRole('button', { name: /remove selected from collection/i }))
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1))
+    const body = JSON.parse((global.fetch as any).mock.calls[0][1].body)
+    expect(body.modelIds).toEqual([])
+    expect(onSaved).toHaveBeenCalledWith(expect.objectContaining({ modelIds: [] }))
+  })
+
+  it('creates a collection with no models when none were selected', async () => {
+    baseRender({ initialModelIds: [] })
+    fireEvent.change(screen.getByPlaceholderText('Collection name'), { target: { value: 'Later' } })
+    // @ts-ignore
+    global.fetch = vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ success: true, collection: { id: 'c1' } }) })
+    fireEvent.click(screen.getByRole('button', { name: /save/i }))
+    await waitFor(() => expect(global.fetch).toHaveBeenCalledTimes(1))
+    expect(JSON.parse((global.fetch as any).mock.calls[0][1].body).modelIds).toEqual([])
+  })
 })

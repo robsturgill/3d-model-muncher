@@ -36,9 +36,12 @@ beforeEach(async () => {
 afterEach(() => tmp.cleanup());
 
 const stored = () => JSON.parse(fs.readFileSync(collectionsFile, 'utf8'));
-const restore = (collections: unknown, collectionsStrategy = 'merge') =>
+const restore = (collections: unknown, collectionsStrategy = 'merge', files: unknown[] = []) =>
   request(app).post('/api/restore-munchie-files')
-    .send({ backupData: { files: [], collections }, collectionsStrategy });
+    .send({ backupData: { files, collections }, collectionsStrategy, strategy: 'path-match' });
+const sidecars = () => fs.readdirSync(tmp.root).filter(n => n.endsWith('-munchie.json')).sort()
+  .map(n => [n, fs.readFileSync(path.join(tmp.root, n), 'utf8')]);
+const grid = async () => ((await request(app).get('/api/models?pageSize=0&showHidden=false')).body as any[]).map(m => m.id);
 
 it('backs up the file named by COLLECTIONS_FILE', async () => {
   await request(app).post('/api/collections').send({ name: 'Mine', modelIds: ['a'] });
@@ -53,64 +56,159 @@ it('backs up the file named by COLLECTIONS_FILE', async () => {
 });
 
 describe('restoring collections', () => {
-  it('repairs what it can and reports what it cannot', async () => {
-    const res = await restore([
-      {
-        id: 'col-1', name: ' Set ', modelIds: ['a', 'a', 7, 'ghost'], coverModelId: 'gone', tags: 'x',
-        groups: [
-          { id: 'g', name: 'One', modelIds: ['a', 'outsider'], extra: true },
-          { id: 'g2', name: 'x'.repeat(900), modelIds: ['a'] },
-        ],
-      },
-      { id: 'col-2', name: '' },
-      { id: 'col-3', name: 'Bad', modelIds: 'a' },
-      null,
-    ]);
-    expect(res.body.success).toBe(true);
-    expect(res.body.collections).toMatchObject({ restored: 1, skipped: 3, unresolvedModelIds: ['ghost'] });
-    expect(res.body.errors).toHaveLength(3);
-    const [set] = stored();
-    expect(set).toMatchObject({ name: 'Set', modelIds: ['a', 'ghost'], tags: [] });
-    expect(set).not.toHaveProperty('coverModelId');
-    expect(set.groups[0]).toEqual({ id: 'g', name: 'One', description: '', modelIds: ['a'] });
-    expect(set.groups[1].modelIds).toEqual([]);
-    expect(set.groups[1].name).toHaveLength(500);
-    const list = await request(app).get('/api/models?pageSize=0&showHidden=false');
-    expect(list.body).toEqual([]);
+  it('writes COLLECTIONS_FILE atomically and keeps the old file as .bak', async () => {
+    fs.writeFileSync(collectionsFile, JSON.stringify([{ id: 'old', name: 'Old', modelIds: [] }]));
+    const before = fs.readFileSync(collectionsFile, 'utf8');
+    const res = await restore([{ id: 'col-1', name: 'Restored', modelIds: ['a'] }], 'replace');
+    expect(res.status).toBe(200);
+    expect(res.body.collections).toMatchObject({ restored: 1, skipped: 0, strategy: 'replace' });
+    expect(stored().map((c: any) => c.id)).toEqual(['col-1']);
+    expect(fs.readFileSync(`${collectionsFile}.bak`, 'utf8')).toBe(before);
+    expect(fs.existsSync(`${collectionsFile}.tmp`)).toBe(false);
+    expect(fs.existsSync(path.join(process.cwd(), 'data', 'collections.json.tmp'))).toBe(false);
   });
 
-  it('never empties the collections because a backup holds nothing usable', async () => {
-    await request(app).post('/api/collections').send({ name: 'Mine', modelIds: ['a'] });
-    const res = await restore([{ nonsense: true }], 'replace');
-    expect(res.body.collections).toMatchObject({ restored: 0, skipped: 1 });
-    expect(stored().map((c: any) => c.name)).toEqual(['Mine']);
-  });
-
-  it('reports collections that are not a list', async () => {
-    const res = await restore({ name: 'x' }, 'replace');
-    expect(res.body.errors[0].error).toMatch(/not a list/);
-    expect(fs.existsSync(collectionsFile)).toBe(false);
-  });
-
-  it('does not duplicate a collection without an id when restored twice', async () => {
-    await restore([{ name: 'No id', modelIds: ['a'] }]);
-    await restore([{ name: 'No id', modelIds: ['a'] }]);
-    expect(stored()).toHaveLength(1);
-  });
-
-  it('leaves collections the backup does not mention, and drops them on replace', async () => {
-    fs.writeFileSync(collectionsFile, JSON.stringify([{ name: 'Hand written, no id', modelIds: [] }]));
+  it('puts restored members straight into the computed membership, touching no sidecar', async () => {
+    const before = sidecars();
+    expect(await grid()).toEqual(['a']);
+    await restore([{ id: 'col-1', name: 'Restored', modelIds: ['a'] }]);
+    expect(await grid()).toEqual([]); // the grid reflects it at once
+    expect(sidecars()).toEqual(before);
     await restore([{ id: 'col-1', name: 'Restored', modelIds: [] }]);
-    expect(stored().map((c: any) => c.name)).toEqual(['Hand written, no id', 'Restored']);
+    expect(await grid()).toEqual(['a']);
+    expect(sidecars()).toEqual(before);
+  });
+
+  it('leaves a model hidden by hand hidden, and never un-hides one', async () => {
+    writeJson(path.join(tmp.root, 'a-stl-munchie.json'), { id: 'a', name: 'a', tags: [], hidden: true });
+    await request(app).post('/api/rebuild-index').send({});
+    const before = sidecars();
+    await restore([{ id: 'col-1', name: 'Set', modelIds: ['a'] }]);
+    await restore([{ id: 'col-1', name: 'Set', modelIds: [] }], 'replace');
+    await restore([], 'replace');
+    expect(sidecars()).toEqual(before);
+    expect(JSON.parse(before[0][1] as string).hidden).toBe(true);
+    expect(await grid()).toEqual([]); // still hidden: nothing re-showed it
+  });
+
+  it('accepts empty collections and empty groups, like saving does', async () => {
+    const res = await restore([
+      { id: 'col-1', name: 'Empty', modelIds: [] },
+      { id: 'col-2', name: 'Has empty group', modelIds: ['a'], groups: [{ id: 'g', name: 'Nobody', modelIds: [] }] },
+    ]);
+    expect(res.status).toBe(200);
+    expect(stored().map((c: any) => c.modelIds)).toEqual([[], ['a']]);
+    expect(stored()[1].groups).toEqual([{ id: 'g', name: 'Nobody', description: '', modelIds: [] }]);
+    const empty = await request(app).post('/api/collections').send({ id: 'col-1', name: 'Empty', modelIds: [] });
+    expect(empty.status).toBe(200);
+  });
+
+  it('makes duplicate group ids in a backup unique, the same way every time', async () => {
+    const groups = [{ id: 'g', name: 'One', modelIds: ['a'] }, { id: 'g', name: 'Two', modelIds: [] }];
+    await restore([{ id: 'col-1', name: 'Set', modelIds: ['a'], groups }]);
+    expect(stored()[0].groups.map((g: any) => g.id)).toEqual(['g', 'g-2']);
+  });
+
+  it('merges by id, backup first, and keeps what the backup does not mention', async () => {
+    fs.writeFileSync(collectionsFile, JSON.stringify([
+      { id: 'keep', name: 'Mine', modelIds: [] },
+      { id: 'col-1', name: 'Old name', modelIds: [] },
+    ]));
+    await restore([{ id: 'col-1', name: 'Restored', modelIds: [] }]);
+    expect(stored().map((c: any) => c.name)).toEqual(['Mine', 'Restored']);
     await restore([{ id: 'col-1', name: 'Restored', modelIds: [] }], 'replace');
     expect(stored().map((c: any) => c.name)).toEqual(['Restored']);
   });
 
-  it('will not write over a damaged collections file', async () => {
+  it('keeps every stored collection when the file already has a repeated id, and says so', async () => {
+    fs.writeFileSync(collectionsFile, JSON.stringify([
+      { id: 'dup', name: 'First', modelIds: [] },
+      { id: 'dup', name: 'Second', modelIds: [] },
+    ]));
+    const res = await restore([{ id: 'other', name: 'Other', modelIds: [] }]);
+    expect(stored().map((c: any) => c.name)).toEqual(['First', 'Second', 'Other']);
+    expect(res.body.collections.warnings).toEqual([{ code: 'duplicate_collection_id', id: 'dup', count: 2 }]);
+  });
+
+  it('is repeatable: restoring the same backup twice changes nothing the second time', async () => {
+    const backup = [{ id: 'col-1', name: 'Set', modelIds: ['a'] }];
+    await restore(backup);
+    const first = fs.readFileSync(collectionsFile, 'utf8');
+    await restore(backup);
+    expect(fs.readFileSync(collectionsFile, 'utf8')).toBe(first);
+  });
+});
+
+describe('a backup with bad collections is refused whole', () => {
+  const bad: Array<[string, unknown, RegExp]> = [
+    ['collections that are not a list', { name: 'x' }, /not a list/],
+    ['an entry that is not an object', ['nope'], /must be an object/],
+    ['a missing name', [{ id: 'c1', name: '' }], /Name is required/],
+    ['a missing id', [{ name: 'No id', modelIds: [] }], /no id/],
+    ['an id that is not a string', [{ id: 7, name: 'x' }], /no id/],
+    ['the same id twice', [{ id: 'c1', name: 'A' }, { id: 'c1', name: 'B' }], /used by another collection/],
+    ['modelIds that are not a list', [{ id: 'c1', name: 'A', modelIds: 'a' }], /modelIds must be an array/],
+    ['a member id that is not a string', [{ id: 'c1', name: 'A', modelIds: ['a', 7] }], /non-empty strings/],
+    ['a blank member id', [{ id: 'c1', name: 'A', modelIds: ['a', ' '] }], /non-empty strings/],
+    ['tags that are not strings', [{ id: 'c1', name: 'A', tags: [1] }], /tags must contain/],
+    ['an over-long name', [{ id: 'c1', name: 'x'.repeat(501) }], /500 characters/],
+    ['a group member that is not in the collection', [{ id: 'c1', name: 'A', modelIds: ['a'], groups: [{ name: 'G', modelIds: ['zz'] }] }], /not in the collection/],
+    ['a member in two groups', [{ id: 'c1', name: 'A', modelIds: ['a'], groups: [{ name: 'G', modelIds: ['a'] }, { name: 'H', modelIds: ['a'] }] }], /more than one group/],
+    ['a good collection next to a bad one', [{ id: 'c1', name: 'Good', modelIds: [] }, { id: 'c2', name: '' }], /Collection 2/],
+  ];
+
+  it.each(bad)('%s', async (_label, collections, message) => {
+    fs.writeFileSync(collectionsFile, JSON.stringify([{ id: 'mine', name: 'Mine', modelIds: [] }]));
+    const collectionsBefore = fs.readFileSync(collectionsFile, 'utf8');
+    const sidecarsBefore = sidecars();
+    const media = path.join(tmp.root, '.munchie_media');
+    const mediaBefore = fs.existsSync(media) ? fs.readdirSync(media) : [];
+    for (const collectionsStrategy of ['merge', 'replace']) {
+      const res = await restore(collections, collectionsStrategy, [
+        { originalPath: 'a-stl-munchie.json', hash: 'x', content: { id: 'a', name: 'changed', tags: ['new'] } },
+      ]);
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error).toMatch(message);
+    }
+    expect(fs.readFileSync(collectionsFile, 'utf8')).toBe(collectionsBefore);
+    expect(fs.existsSync(`${collectionsFile}.bak`)).toBe(false);
+    expect(sidecars()).toEqual(sidecarsBefore);
+    expect(fs.existsSync(media) ? fs.readdirSync(media) : []).toEqual(mediaBefore);
+  });
+
+  it('rejects an unknown strategy', async () => {
+    const res = await request(app).post('/api/restore-munchie-files')
+      .send({ backupData: { files: [], collections: [] }, collectionsStrategy: 'wipe' });
+    expect(res.status).toBe(400);
+    const other = await request(app).post('/api/restore-munchie-files')
+      .send({ backupData: { files: [] }, strategy: 'yolo' });
+    expect(other.status).toBe(400);
+  });
+
+  it('rejects too many collections', async () => {
+    const many = Array.from({ length: 10001 }, (_, i) => ({ id: `c${i}`, name: 'x', modelIds: [] }));
+    const res = await restore(many);
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/more than 10000/);
+  });
+
+  it('will not write over a damaged collections file, nor touch any sidecar', async () => {
     fs.writeFileSync(collectionsFile, '[{');
-    const res = await restore([{ id: 'col-1', name: 'Restored', modelIds: [] }], 'replace');
-    expect(res.body.collections).toMatchObject({ restored: 0, skipped: 1 });
-    expect(res.body.errors[0].error).toMatch(/cannot be read/);
+    const sidecarsBefore = sidecars();
+    const res = await restore([{ id: 'col-1', name: 'Restored', modelIds: [] }], 'replace', [
+      { originalPath: 'a-stl-munchie.json', hash: 'x', content: { id: 'a', name: 'changed', tags: ['new'] } },
+    ]);
+    expect(res.status).toBe(500);
+    expect(res.body.code).toBe('collections_unreadable');
     expect(fs.readFileSync(collectionsFile, 'utf8')).toBe('[{');
+    expect(sidecars()).toEqual(sidecarsBefore);
+  });
+
+  it('leaves the collections alone when the backup has none', async () => {
+    await request(app).post('/api/collections').send({ name: 'Mine', modelIds: ['a'] });
+    const res = await request(app).post('/api/restore-munchie-files').send({ backupData: { files: [] }, collectionsStrategy: 'replace' });
+    expect(res.status).toBe(200);
+    expect(stored().map((c: any) => c.name)).toEqual(['Mine']);
   });
 });

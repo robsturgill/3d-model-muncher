@@ -257,6 +257,121 @@ function reconcileCollectionGroups(groups, allowedModelIds) {
     })));
 }
 
+// Limits and checks for what a client (or a backup file) may put in a collection.
+// Anything outside them is refused with a 400 before a byte is written.
+const MAX_COLLECTIONS = 10000;
+const MAX_MODELS_PER_COLLECTION = 100000;
+const MAX_COLLECTION_NAME_LENGTH = 500;
+const MAX_COLLECTION_DESCRIPTION_LENGTH = 5000;
+const MAX_COLLECTION_TAGS = 200;
+const MAX_COLLECTION_TAG_LENGTH = 100;
+const MAX_COLLECTION_IMAGES = 50;
+
+function requireText(value, label, max, { required = false } = {}) {
+  if (value === undefined || value === null) {
+    if (required) throw new CollectionValidationError(`${label} is required`);
+    return '';
+  }
+  if (typeof value !== 'string') throw new CollectionValidationError(`${label} must be a string`);
+  const text = value.trim();
+  if (required && !text) throw new CollectionValidationError(`${label} is required`);
+  if (text.length > max) throw new CollectionValidationError(`${label} must be ${max} characters or fewer`);
+  return text;
+}
+
+// Every entry must be a non-blank string; nothing is dropped quietly.
+function requireStringList(value, label, max, maxEntryLength) {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new CollectionValidationError(`${label} must be an array`);
+  if (value.length > max) throw new CollectionValidationError(`${label} cannot have more than ${max} entries`);
+  for (const entry of value) {
+    if (typeof entry !== 'string' || entry.trim() === '') {
+      throw new CollectionValidationError(`${label} must contain only non-empty strings`);
+    }
+    if (maxEntryLength && entry.length > maxEntryLength) {
+      throw new CollectionValidationError(`Each entry of ${label} must be ${maxEntryLength} characters or fewer`);
+    }
+  }
+  return Array.from(new Set(value));
+}
+
+/**
+ * The checked, trimmed fields of a collection from a request or a backup.
+ * `modelIds` is left out of the result when the input has none, so an update can
+ * tell "leave membership alone" from "clear it". Empty collections and empty
+ * groups are valid. Throws CollectionValidationError.
+ */
+function checkCollectionFields(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw new CollectionValidationError('A collection must be an object');
+  if (input.coverModelId !== undefined && input.coverModelId !== null && typeof input.coverModelId !== 'string') {
+    throw new CollectionValidationError('coverModelId must be a string');
+  }
+  if (input.groups !== undefined && input.groups !== null && !Array.isArray(input.groups)) {
+    throw new CollectionValidationError('groups must be an array when provided');
+  }
+  const fields = {
+    name: requireText(input.name, 'Name', MAX_COLLECTION_NAME_LENGTH, { required: true }),
+    description: requireText(input.description, 'description', MAX_COLLECTION_DESCRIPTION_LENGTH),
+    category: requireText(input.category, 'category', MAX_COLLECTION_NAME_LENGTH),
+    tags: requireStringList(input.tags, 'tags', MAX_COLLECTION_TAGS, MAX_COLLECTION_TAG_LENGTH),
+    images: requireStringList(input.images, 'images', MAX_COLLECTION_IMAGES),
+  };
+  if (input.modelIds !== undefined) fields.modelIds = requireStringList(input.modelIds, 'modelIds', MAX_MODELS_PER_COLLECTION);
+  return fields;
+}
+
+/**
+ * A backup's collections, checked as a whole: the first fault refuses all of
+ * them. Each needs a string id, ids must be unique, and groups follow the same
+ * rules as on save. Returns what is safe to store.
+ */
+function validateRestoredCollections(incoming) {
+  if (!Array.isArray(incoming)) throw new CollectionValidationError('The collections in this backup are not a list');
+  if (incoming.length > MAX_COLLECTIONS) throw new CollectionValidationError(`A backup cannot hold more than ${MAX_COLLECTIONS} collections`);
+  const seen = new Set();
+  return incoming.map((entry, i) => {
+    const where = `Collection ${i + 1}${entry && typeof entry.name === 'string' ? ` ("${entry.name.slice(0, 40)}")` : ''}`;
+    try {
+      const fields = checkCollectionFields(entry);
+      if (typeof entry.id !== 'string' || !entry.id.trim()) throw new CollectionValidationError('it has no id');
+      if (seen.has(entry.id)) throw new CollectionValidationError(`the id "${entry.id}" is used by another collection in the backup`);
+      seen.add(entry.id);
+      const modelIds = fields.modelIds || [];
+      const collection = {
+        ...entry,
+        ...fields,
+        modelIds,
+        groups: normalizeCollectionGroups(entry.groups, modelIds),
+      };
+      if (collection.coverModelId == null || !modelIds.includes(collection.coverModelId)) delete collection.coverModelId;
+      return collection;
+    } catch (e) {
+      if (e instanceof CollectionValidationError) throw new CollectionValidationError(`${where}: ${e.message}`);
+      throw e;
+    }
+  });
+}
+
+// What is wrong, but stored, in a collections file that was loaded. Nothing is changed or dropped.
+function collectionWarnings(collections) {
+  const warnings = [];
+  const counts = new Map();
+  for (const collection of collections) {
+    if (collection && typeof collection.id === 'string') counts.set(collection.id, (counts.get(collection.id) || 0) + 1);
+    const groupIds = new Map();
+    for (const group of (collection && Array.isArray(collection.groups) ? collection.groups : [])) {
+      if (group && group.id) groupIds.set(group.id, (groupIds.get(group.id) || 0) + 1);
+    }
+    for (const [id, count] of groupIds) {
+      if (count > 1) warnings.push({ code: 'duplicate_group_id', collectionId: collection.id, id, count });
+    }
+  }
+  for (const [id, count] of counts) {
+    if (count > 1) warnings.push({ code: 'duplicate_collection_id', id, count });
+  }
+  return warnings;
+}
+
 // Collection pictures are stored like model pictures: as files in .munchie_media,
 // named in collections.json. A picture that cannot be stored stays inline.
 function storeCollectionImages(images) {
@@ -471,7 +586,8 @@ app.get('/api/health', (req, res) => {
 app.get('/api/collections', (req, res) => {
   try {
     const cols = loadCollections();
-    res.json({ success: true, collections: cols.map(toCollectionView) });
+    const warnings = collectionWarnings(cols);
+    res.json({ success: true, collections: cols.map(toCollectionView), ...(warnings.length > 0 ? { warnings } : {}) });
   } catch (e) {
     sendCollectionsError(res, e, 'Failed to load collections');
   }
@@ -507,22 +623,20 @@ app.get('/api/collections/cover-models', (req, res) => {
 // Create or update a collection
 app.post('/api/collections', oneAtATime(async (req, res) => {
   try {
-    const { id, name, description = '', modelIds = [], coverModelId, category = '', tags = [], images = [], groups } = req.body || {};
-    if (!name || typeof name !== 'string' || name.trim() === '') {
-      return res.status(400).json({ success: false, error: 'Name is required' });
+    const body = req.body || {};
+    const { id, coverModelId, groups } = body;
+    if (id !== undefined && id !== null && typeof id !== 'string') {
+      return res.status(400).json({ success: false, error: 'id must be a string' });
     }
-    if (!Array.isArray(modelIds)) {
-      return res.status(400).json({ success: false, error: 'modelIds must be an array' });
-    }
-    if (groups !== undefined && !Array.isArray(groups)) {
-      return res.status(400).json({ success: false, error: 'groups must be an array when provided' });
-    }
+    // Everything is checked before anything is read or written. An empty collection
+    // (no models) and an empty group are valid here, in restore and in the UI.
+    const fields = checkCollectionFields(body);
+    const { name, description, category, tags, images } = fields;
 
     const now = new Date().toISOString();
-    const body = req.body || {};
-    const hasGroupsPayload = Object.prototype.hasOwnProperty.call(body, 'groups');
+    const hasGroupsPayload = Object.prototype.hasOwnProperty.call(body, 'groups') && groups !== undefined;
     // An absent `modelIds` means "leave membership alone"; an empty array means "clear it".
-    const hasModelIdsPayload = Object.prototype.hasOwnProperty.call(body, 'modelIds');
+    const hasModelIdsPayload = fields.modelIds !== undefined;
 
     ensureModelIndex(); // upgrades an older library before its collections change
     const cols = loadCollections();
@@ -534,14 +648,15 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
         return res.status(404).json({ success: false, error: 'Collection not found' });
       }
       const prev = cols[idx] || { modelIds: [] };
-      const normalizedIds = hasModelIdsPayload ? uniqueStringArray(modelIds) : uniqueStringArray(prev.modelIds);
+      const normalizedIds = hasModelIdsPayload ? fields.modelIds : uniqueStringArray(prev.modelIds);
       const nextGroups = hasGroupsPayload
         ? normalizeCollectionGroups(groups, normalizedIds)
         : reconcileCollectionGroups(prev.groups, normalizedIds);
       const updated = { ...prev, name, description, modelIds: normalizedIds, coverModelId, groups: nextGroups, lastModified: now };
-      if (typeof category === 'string') updated.category = category;
-      if (Array.isArray(tags)) updated.tags = Array.from(new Set(tags.filter(t => typeof t === 'string')));
-      if (Array.isArray(images)) updated.images = storeCollectionImages(images.filter(s => typeof s === 'string'));
+      // Left out of the request means unchanged
+      if (Object.prototype.hasOwnProperty.call(body, 'category')) updated.category = category;
+      if (Object.prototype.hasOwnProperty.call(body, 'tags')) updated.tags = tags;
+      if (Object.prototype.hasOwnProperty.call(body, 'images')) updated.images = storeCollectionImages(images);
       cols[idx] = updated;
       saveCollections(cols);
       try {
@@ -552,9 +667,13 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       }
       result = updated;
     } else {
-      const normalizedIds = uniqueStringArray(modelIds);
+      const normalizedIds = fields.modelIds || [];
       const normalizedGroups = normalizeCollectionGroups(groups, normalizedIds);
-      const newCol = { id: makeId(), name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags: Array.isArray(tags) ? Array.from(new Set(tags.filter(t => typeof t === 'string'))) : [], images: Array.isArray(images) ? storeCollectionImages(images.filter(s => typeof s === 'string')) : [], created: now, lastModified: now };
+      // Ids are made here, never taken from the client; draw again on a clash
+      const taken = new Set(cols.map(c => c && c.id));
+      let newId = makeId();
+      while (taken.has(newId)) newId = makeId();
+      const newCol = { id: newId, name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags, images: storeCollectionImages(images), created: now, lastModified: now };
       cols.push(newCol);
       saveCollections(cols);
       try {
@@ -564,10 +683,12 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       }
       result = newCol;
     }
+    const warnings = collectionWarnings(cols);
     res.json({
       success: true,
       collection: toCollectionView(result),
       ...(unresolvedModelIds.length > 0 ? { unresolvedModelIds } : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     });
   } catch (e) {
     if (e instanceof CollectionValidationError) {
@@ -3016,93 +3137,47 @@ app.post('/api/backup-munchie-files', async (req, res) => {
 });
 
 /**
- * A collection from a backup file, made safe to store: what can be repaired is,
- * and an entry that is not a collection at all throws.
+ * Merge or replace collections.json with those from a backup. They have been
+ * checked already (validateRestoredCollections), so this only decides what the
+ * file holds and writes it in one atomic step that keeps the old file as .bak.
+ * Throws, writing nothing, if the current file cannot be replaced safely.
  */
-function sanitizeRestoredCollection(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new CollectionValidationError('not a collection');
-  const name = typeof entry.name === 'string' ? entry.name.trim() : '';
-  if (!name) throw new CollectionValidationError('it has no name');
-  if (entry.modelIds !== undefined && !Array.isArray(entry.modelIds)) {
-    throw new CollectionValidationError(`"${name}": modelIds is not a list`);
+function restoreCollections(incoming, strategy) {
+  const counts = { restored: incoming.length, skipped: 0, strategy };
+  const current = loadCollections();
+  let next;
+  if (strategy === 'replace') {
+    next = incoming.map(collection => ({ ...collection, images: storeCollectionImages(collection.images) }));
+  } else {
+    // merge by id (the backup wins). A stored collection with a repeated id keeps
+    // its place and content: only the first of them is replaced, none is dropped.
+    const byId = new Map(incoming.map(collection => [collection.id, { ...collection, images: storeCollectionImages(collection.images) }]));
+    next = current.map(stored => {
+      const restored = byId.get(stored.id);
+      byId.delete(stored.id);
+      return restored || stored;
+    });
+    next.push(...byId.values());
   }
-  const modelIds = uniqueStringArray(entry.modelIds);
-  const clip = value => (typeof value === 'string' ? value.slice(0, MAX_GROUP_TEXT_LENGTH) : '');
-
-  // Each member may be in one group only, and only members can be grouped
-  const ungrouped = new Set(modelIds);
-  const groups = uniqueGroupIds((Array.isArray(entry.groups) ? entry.groups : [])
-    .filter(group => group && typeof group === 'object')
-    .slice(0, MAX_GROUPS_PER_COLLECTION)
-    .map(group => ({
-      id: normalizeGroupId(group.id),
-      name: clip(group.name).trim() || 'Untitled group',
-      description: clip(group.description),
-      modelIds: uniqueStringArray(group.modelIds).filter(id => ungrouped.delete(id)).slice(0, MAX_MODELS_PER_GROUP),
-    })));
-
-  const collection = {
-    ...entry,
-    // Derived from the content, so restoring the same backup again does not duplicate it
-    id: typeof entry.id === 'string' && entry.id.trim()
-      ? entry.id
-      : `col-r-${crypto.createHash('md5').update(JSON.stringify([name, modelIds])).digest('hex').slice(0, 12)}`,
-    name,
-    description: typeof entry.description === 'string' ? entry.description : '',
-    modelIds,
-    groups,
-    category: typeof entry.category === 'string' ? entry.category : '',
-    tags: uniqueStringArray(entry.tags),
-    images: uniqueStringArray(entry.images),
-  };
-  if (!modelIds.includes(collection.coverModelId)) delete collection.coverModelId;
-  return collection;
-}
-
-/** Merge or replace collections.json with those from a backup. */
-function restoreCollections(incoming, strategy, errors) {
-  const counts = { restored: 0, skipped: 0, strategy };
-  const report = error => errors.push({ originalPath: 'collections.json', error });
-  try {
-    const byId = new Map();
-    for (const entry of incoming) {
-      try {
-        const collection = sanitizeRestoredCollection(entry);
-        collection.images = storeCollectionImages(collection.images);
-        byId.set(collection.id, collection);
-      } catch (e) {
-        if (!(e instanceof CollectionValidationError)) throw e;
-        counts.skipped++;
-        report(`Collection not restored: ${e.message}`);
-      }
-    }
-    // A backup with nothing usable in it must not empty the stored collections
-    if (incoming.length > 0 && byId.size === 0) return counts;
-
-    let next;
-    if (strategy === 'replace') {
-      next = Array.from(byId.values());
-    } else {
-      // merge by id (the backup wins), append new ones
-      next = loadCollections().map(current => {
-        const restored = byId.get(current.id);
-        byId.delete(current.id);
-        return restored || current;
-      });
-      next.push(...byId.values());
-    }
-    saveCollections(next);
-    counts.restored = next.length;
-  } catch (e) {
-    counts.skipped = incoming.length;
-    console.warn('Failed to restore collections from backup:', e && e.message ? e.message : e);
-    report('Failed to restore collections: ' + (e && e.message ? e.message : e));
-  }
+  saveCollections(next);
+  const warnings = collectionWarnings(current);
+  if (warnings.length > 0) counts.warnings = warnings;
   return counts;
 }
 
 /** `open` returns the backup's records; restore reads them twice. */
-async function runRestore(res, open, { strategy = 'hash-match', collectionsStrategy = 'merge' }) {
+const RESTORE_STRATEGIES = ['hash-match', 'path-match', 'force'];
+const COLLECTION_STRATEGIES = ['merge', 'replace'];
+
+async function runRestore(res, open, { strategy, collectionsStrategy }) {
+  strategy = strategy || 'hash-match';
+  collectionsStrategy = collectionsStrategy || 'merge';
+  if (!RESTORE_STRATEGIES.includes(strategy)) {
+    return res.status(400).json({ success: false, error: `strategy must be one of: ${RESTORE_STRATEGIES.join(', ')}` });
+  }
+  if (!COLLECTION_STRATEGIES.includes(collectionsStrategy)) {
+    return res.status(400).json({ success: false, error: `collectionsStrategy must be one of: ${COLLECTION_STRATEGIES.join(', ')}` });
+  }
   const release = migration.acquire('restore');
   if (!release) return libraryBusy(res);
   const modelsDir = getAbsoluteModelsPath();
@@ -3118,7 +3193,8 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
         backupRoot: getBackupRoot(),
         strategy,
         computeMD5,
-        restoreCollections: (incoming, errors) => restoreCollections(incoming, collectionsStrategy, errors),
+        checkCollections: validateRestoredCollections,
+        restoreCollections: (incoming) => restoreCollections(incoming, collectionsStrategy),
       });
     } finally {
       // Also after a failure: some sidecars may already have been replaced
@@ -3141,8 +3217,12 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
     console.log(`Restore completed: ${summary}`);
   } catch (error) {
     console.error('Restore error:', error);
-    const status = error instanceof backupStore.InvalidBackup ? 400 : 500;
-    res.status(status).json({ success: false, error: error.message });
+    const invalid = error instanceof backupStore.InvalidBackup || error instanceof CollectionValidationError;
+    res.status(invalid ? 400 : 500).json({
+      success: false,
+      error: error.message,
+      ...(error instanceof collectionStore.CollectionsUnreadable ? { code: 'collections_unreadable' } : {}),
+    });
   } finally {
     release();
   }
