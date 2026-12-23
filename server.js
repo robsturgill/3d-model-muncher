@@ -1083,6 +1083,7 @@ app.post('/api/save-model', async (req, res) => {
 //   page (default 1), pageSize (default 50, 0 = all),
 //   search, category, printStatus (all|printed|unprinted), license, fileType (all|3mf|stl),
 //   tags (comma-separated), showHidden (true|false), showMissingImages (true|false),
+//   ids (repeatable: ?ids=a&ids=b — only those models),
 //   sort (none|name_asc|name_desc|modified_asc|modified_desc)
 app.get('/api/models', async (req, res) => {
   try {
@@ -1096,10 +1097,16 @@ app.get('/api/models', async (req, res) => {
     let models = modelIndex.getAll();
 
     // --- Filtering ---
-    const { search, category, printStatus, license, fileType, tags, showHidden, showMissingImages, sort, page, pageSize: pageSizeParam } = req.query;
+    const { search, category, printStatus, license, fileType, tags, showHidden, showMissingImages, sort, page, pageSize: pageSizeParam, ids } = req.query;
 
-    // showHidden: default false — hide hidden models unless explicitly requested
-    if (showHidden !== 'true') {
+    if (ids !== undefined) {
+      const wanted = new Set([].concat(ids));
+      models = models.filter(m => wanted.has(m.id));
+    }
+
+    // Hidden models are included unless the caller opts out: collection members
+    // are hidden, and the client needs them for collection views and covers.
+    if (showHidden === 'false') {
       models = models.filter(m => !m.hidden);
     }
 

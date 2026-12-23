@@ -93,7 +93,7 @@ docker-compose up -d
 ## API Endpoints
 
 **Main Endpoints:**
-- `GET /api/models` - Get all model metadata
+- `GET /api/models` - Get all model metadata, hidden models included (`?showHidden=false` leaves them out; `?ids=a&ids=b` returns only those)
 - `POST /api/save-model` - Save model changes
 - `POST /api/scan-models` - Scan models directory
 - `GET /api/validate-3mf` - Validate 3MF & STL file integrity
