@@ -63,13 +63,44 @@ npx vitest run tests/gcodeParser.test.ts
 
 These are plain CommonJS modules — no compilation step, require directly from `server.js`.
 
-- **`modelIndex.js`** — In-memory index built at startup via `buildIndex()`. Eliminates per-request filesystem scanning of all munchie.json files.
-  - **Keyed by sidecar path**, so same-named files in different folders (or copied folders) are all listed.
+- **`modelIndex.js`** — In-memory index built at startup. Eliminates per-request filesystem scanning of all munchie.json files.
+  - **Keyed by sidecar path**, so same-named files in different folders (or copied folders) are all listed. `getAll()` lists them in directory-walk order, however they were added.
   - `getAll()` — returns all lightweight entries (used by `/api/models`)
-  - `get(id)` / `getMunchieJsonPath(id)` / `getIdForPath(path)` / `getAllMunchieJsonPaths()` — O(1) lookups
+  - `get(id)` / `getMunchieJsonPath(id)` / `getIdForPath(path)` / `getHidden()` / `getAllMunchieJsonPaths()` — lookups
   - `refresh(path)` — re-reads one sidecar: adds, updates, or drops it when the sidecar or model file is gone. `updateFromDisk`, `addFromDisk` and `remove` are thin wrappers.
-  - `rebuild()` — full rescan (used after bulk operations)
+  - `sync(root, { force })` — async: compares size and mtime, reads only new, changed and removed sidecars (all of them with `force`), and hands the event loop back as it goes.
+  - `loadIndex(root)` / `configureCache(file)` / `saveCache()` — startup from the cache file. `buildIndex(root)` reads everything, synchronously.
   - Lightweight entries strip `parsedImages` and `userDefined.images` blobs (use `hasImages` / `imageCount`); for v2 models they resolve `thumbnailUrl` directly to `/api/media/<filename>` to skip the thumbnail endpoint entirely.
+
+#### Keeping the index current
+
+- **Never rebuild the whole index after a write.** Any code that writes or deletes a sidecar or model file calls `modelIndex.refresh(sidecarPath)`; after bulk work on unknown files (scan, restore) `await modelIndex.sync(root)` before responding. `tests/server/index-writes.test.ts` enforces this.
+- `refresh` and each step of `sync` read the disk and apply it in one tick, so they can overlap with other writes. Keep it that way: no `await` between reading a sidecar and writing it back.
+- Files added, edited or removed outside the app show up after a scan, `POST /api/rebuild-index` or a restart, not on the next write.
+- Collection create, update and delete yield while they update sidecars, so they run one at a time (`oneAtATime`).
+- **Index cache:** `data/index-cache.json` (override: `MUNCHIE_INDEX_CACHE`), written only by the real server, atomically, about 2 s after a change. At startup a sidecar is re-read only if its size or mtime differs or its model file appeared or vanished. It is safe to delete. A damaged cache, one from another models folder or from different entry-building code is ignored and the index is built from disk. A change made outside the app that keeps both size and mtime is only seen by `POST /api/rebuild-index`.
+
+#### Performance (measured)
+
+Synthetic STL libraries with small (v2) sidecars on a virtiofs share, 4 cores, `3d-model-muncher-review/d1/s4-bench.mjs`. "Before" is commit 1aaecc3. Times in ms.
+
+| | 2k before | 2k | 10k before | 10k | 20k before | 20k |
+|---|---|---|---|---|---|---|
+| Start, no cache | 647 | 649 | 1864 | 1963 | 5699 | 4281 |
+| Start, warm cache | 617 | 313 | 1826 | 513 | 3342 | 721 |
+| Upload one model | 349 | 16 | 1508 | 15 | 3107 | 16 |
+| Create a collection (1 model) | 608 | 18 | 2889 | 22 | 5708 | 23 |
+| Add 500 models to it | 1814 | 742 | 3818 | 999 | 6903 | 758 |
+| Delete that collection | 1148 | 733 | 3559 | 1227 | 6022 | 756 |
+| Delete one model | 308 | 9 | 1320 | 12 | 2731 | 32 |
+| Delete a model with pictures | 607 | 467 | 2876 | 1712 | 6144 | 3466 |
+| Scan, nothing new | 1410 | 840 | 6718 | 4135 | 30937 | 8287 |
+| Longest `/api/health` delay during the scan | 1408 | 44 | 6720 | 54 | 30934 | 55 |
+
+- With 10k v1 sidecars (60 KB each): warm start 2428 → 514, upload 1911 → 16, scan 26552 → 4859, peak memory 1481 → 247 MB.
+- Memory with small sidecars, end of run: 10k 238 → 246 MB, 20k 248 → 387 MB (peak 365 → 387).
+- Collection changes cost file writes per model changed, so 500 models depend on the disk (about 75 ms on local ext4 at 10k). On the share a single write was seen to stall for 0.3–0.5 s, and once a 500-model delete took 4.6 s.
+- Deleting a picture reads every sidecar once to check that nothing else uses it.
 
 #### Model ids
 
