@@ -38,11 +38,13 @@ For large libraries, inline base64 images embedded in munchie.json files can mak
 2. Click **"Migrate Images"** at the bottom of the page
 3. A summary shows how many files were migrated, already migrated, or errored
 
-The migration is idempotent — safe to run multiple times. Both formats (inline and extracted) are supported simultaneously during transition. After migration, future saves and uploads automatically extract new images to `.munchie_media/`.
+The migration is idempotent — safe to run multiple times. Both formats (inline and extracted) are supported simultaneously during transition. Uploads, scans, regenerates and saves write new images straight to `.munchie_media/`, whether or not you have run the migration.
+
+Image files are named after their content, so models with the same picture share one file. A file is removed only when no model or collection uses it any more. Image data that cannot be decoded is left inside the munchie.json and listed as an error.
 
 ### Backing Up After Migration
 
-The `.munchie_media/` folder lives inside your models directory and is included in your existing volume mount, so it persists alongside your models automatically. The standard "Create Backup" only covers `*-munchie.json` metadata — it does **not** include `.munchie_media/` image files, but those are regenerable from your original `.3mf`/`.stl` files via a rescan.
+The `.munchie_media/` folder lives inside your models directory and is included in your existing volume mount, so it persists alongside your models automatically. The standard "Create Backup" only covers `*-munchie.json` metadata — it does **not** include `.munchie_media/` image files. Pictures embedded in `.3mf` files can be recreated with Regenerate, but **images you added yourself cannot**, so back up the `.munchie_media/` folder together with your models.
 
 ## Technical Notes
 

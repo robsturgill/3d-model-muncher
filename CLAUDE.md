@@ -44,13 +44,20 @@ npx vitest run tests/gcodeParser.test.ts
 ### Data Storage (File-Based, No Database)
 
 - `models/*-munchie.json` — metadata sidecar for each 3D model (~2-5KB after image migration)
-- `models/.munchie_media/` — centralized image store for extracted images (created by "Migrate Images" in Settings → Backup)
+- `models/.munchie_media/` — shared image store; files are named after their content (`<sha256>.<ext>`)
 - `data/config.json` — app configuration
 - `data/collections.json` — user-defined collections (and the groups nested inside them)
 
 **`imageVersion` field in munchie.json:**
-- `1` (or absent) — images stored as inline base64 data URLs inside `parsedImages` / `userDefined.images`
-- `2` — images extracted to `.munchie_media/`; those fields contain filenames like `5d486324c27f_parsed_0.png` instead of base64. The `/api/media/` route serves these files.
+- absent (or `1`) — images are inline base64 data URLs in `parsedImages` / `userDefined.images`. Sidecars written before v2 stay like this until they are saved with images (`save-model`) or migrated. A v1 sidecar with no images never needs the field. Scan does not convert existing sidecars.
+- `2` — `parsedImages` holds file names in `.munchie_media/`, `userDefined.images` holds `{ id, file }`. Every sidecar the app creates or regenerates (upload, scan, regenerate) is v2, **with or without images**.
+- A v2 sidecar can still contain an inline data URL: an image that is not intact base64 of a PNG, JPEG, GIF, WebP, BMP or AVIF, or that could not be written, is left where it is rather than lost. Read paths must handle both.
+
+**Media file rules:**
+- New files are `<sha256 of the bytes>.<ext>`: identical images are stored once, different images never collide, and an existing file is never overwritten.
+- Files from the older `{hash12}_{parsed|user}_{n}.{ext}` scheme are still read; the sidecar just names them.
+- Files are shared, so never delete one directly. Use `mediaStore.removeUnreferenced()`, which first checks every `*-munchie.json` (including ones the listing skips) and `collections.json`, and deletes nothing if any of them cannot be read. So one corrupt or empty sidecar stops cleanup (leftover files, no data loss); the server logs why.
+- Restoring a backup never deletes media files.
 
 ### Server Utilities (`server-utils/`)
 
@@ -73,11 +80,14 @@ The `id` stored in a sidecar is kept as-is, so existing API clients and `collect
 - Upload names a new model after its file; if that id is taken it stores the suffixed form (`idForNewModel`).
 - Regenerate keeps a sidecar's existing id.
 
-- **`imageExtractor.js`** — Extracts inline base64 images from munchie.json to `.munchie_media/`.
-  - `extractImages(munchieJsonPath, modelsRoot)` — migrates one file; sets `imageVersion: 2`; idempotent (skips v2 files).
-  - `extractNewUserImages(model, modelsRoot)` — called in `/api/save-model` to extract any new user-uploaded images on already-migrated (v2) models.
-  - `translateV2ToUrls(model)` — converts v2 filenames to `/api/media/` URLs for client consumption.
+- **`mediaStore.js`** — the files in `.munchie_media/`.
+  - `storeDataUrl(dataUrl, modelsRoot)` — validates and writes an image; returns its name, or `null` (keep the data URL).
+  - `removeUnreferenced(names, modelsRoot, otherJsonFiles)` — deletes those nothing refers to. Unchanged sidecars are only stat'ed after the first call (about 50 ms at 10k models). Call it after the change is written, once per bulk operation.
   - `getMediaDir(modelsRoot)` — returns path to `.munchie_media/` directory.
+- **`imageExtractor.js`** — the v1/v2 sidecar formats.
+  - `externalizeImages(model, modelsRoot)` — moves data URLs to files and turns `/api/media/` URLs sent back by the client into file names. Used by every sidecar write.
+  - `extractImages(munchieJsonPath, modelsRoot)` — migrates one file; idempotent. Reports images it had to leave inline.
+  - `translateV2ToUrls(model)` — converts v2 filenames to `/api/media/` URLs for client consumption.
   - Filenames use first 12 chars of the model hash + source + index: `{hash12}_{parsed|user}_{n}.{ext}`
 
 ### Key Backend Utilities (edit in `src/utils/`, then run `npm run build:backend`)
@@ -122,9 +132,9 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
   - **Hidden models are included by default**; `showHidden=false` leaves them out. Do not make exclusion the default: collection members are hidden, and the client filters them itself so that "Show Hidden", collection views and covers work.
   - `ids` is repeatable (`?ids=a&ids=b`) and returns only those models, hidden or not. Very large sets can exceed the URL length limit.
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
-- `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles v1 (decodes inline base64) and v2 (reads file from `.munchie_media/`). Not called for v2 models in the grid because the index resolves `/api/media/` URLs directly.
+- `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline base64 and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
-- `POST /api/migrate-images` — batch-migrates all indexed munchie.json files from v1 to v2 using `imageExtractor.extractImages()`. Returns `{ migrated, skipped, errors }`. Rebuilds the index on completion.
+- `POST /api/migrate-images` — batch-migrates all indexed munchie.json files from v1 to v2 using `imageExtractor.extractImages()`. Returns `{ migrated, skipped, errors, errorList }`; a sidecar with a bad image counts in `errors` (and in `migrated` if other images were extracted). Rebuilds the index on completion.
 - `POST /api/rebuild-index` — forces a full rescan and index rebuild without a server restart.
 
 ### Settings Architecture
