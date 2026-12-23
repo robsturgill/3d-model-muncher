@@ -17,7 +17,7 @@ const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
 const backupStore = require('./server-utils/backup');
-const { makeYielder, walkSidecars } = require('./server-utils/fsUtils');
+const { makeYielder, walkSidecars, copyFileAtomic } = require('./server-utils/fsUtils');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -268,6 +268,41 @@ function reconcileCollectionGroups(groups, allowedModelIds) {
     })));
 }
 
+// Collection pictures are stored like model pictures: as files in .munchie_media,
+// named in collections.json. A picture that cannot be stored stays inline.
+function storeCollectionImages(images) {
+  const modelsRoot = getAbsoluteModelsPath();
+  return images.map(image => {
+    if (typeof image !== 'string') return image;
+    if (image.startsWith('data:')) return mediaStore.storeDataUrl(image, modelsRoot) || image;
+    if (image.startsWith(mediaStore.MEDIA_URL_PREFIX)) return mediaStore.toMediaName(image) || image;
+    return image;
+  });
+}
+
+// A stored file name as the URL the client can show; anything else as it is
+const collectionImageUrl = image => (typeof image === 'string' && mediaStore.toMediaName(image) === image
+  ? mediaStore.MEDIA_URL_PREFIX + encodeURIComponent(image)
+  : image);
+
+// Move pictures still inline in collections.json into files. The file as it was
+// is kept beside it, as `.pre-upgrade`.
+function externalizeStoredCollectionImages() {
+  let changed = false;
+  const next = loadCollections().map(collection => {
+    const inline = image => typeof image === 'string' && image.startsWith('data:');
+    if (!Array.isArray(collection.images) || !collection.images.some(inline)) return collection;
+    const images = storeCollectionImages(collection.images);
+    if (images.every((image, i) => image === collection.images[i])) return collection;
+    changed = true;
+    return { ...collection, images };
+  });
+  if (!changed) return;
+  const original = collectionStore.preUpgradeName(collectionsFilePath);
+  if (!fs.existsSync(original)) copyFileAtomic(collectionsFilePath, original);
+  saveCollections(next);
+}
+
 // Shape a collection for an API response without persisting anything. Read paths
 // must not rewrite stored data: normalizing inside loadCollections() meant a write
 // to one collection silently rewrote every other collection on disk.
@@ -277,6 +312,7 @@ function toCollectionView(collection) {
     ...collection,
     modelIds: uniqueStringArray(collection.modelIds),
     groups: Array.isArray(collection.groups) ? uniqueGroupIds(collection.groups) : [],
+    ...(Array.isArray(collection.images) ? { images: collection.images.map(collectionImageUrl) } : {}),
   };
 }
 
@@ -332,6 +368,11 @@ function upgradeLibrary() {
     return; // reported by the collection routes; tried again once it is readable
   }
   upgradedRoot = root;
+  try {
+    externalizeStoredCollectionImages();
+  } catch (e) {
+    console.error('[collections] Pictures stay inline:', e.message);
+  }
   try {
     hiddenUpgrade.run({
       root,
@@ -527,7 +568,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       const updated = { ...prev, name, description, modelIds: normalizedIds, coverModelId, groups: nextGroups, lastModified: now };
       if (typeof category === 'string') updated.category = category;
       if (Array.isArray(tags)) updated.tags = Array.from(new Set(tags.filter(t => typeof t === 'string')));
-      if (Array.isArray(images)) updated.images = images.filter(s => typeof s === 'string');
+      if (Array.isArray(images)) updated.images = storeCollectionImages(images.filter(s => typeof s === 'string'));
       cols[idx] = updated;
       saveCollections(cols);
       try {
@@ -540,7 +581,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
     } else {
       const normalizedIds = uniqueStringArray(modelIds);
       const normalizedGroups = normalizeCollectionGroups(groups, normalizedIds);
-      const newCol = { id: makeId(), name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags: Array.isArray(tags) ? Array.from(new Set(tags.filter(t => typeof t === 'string'))) : [], images: Array.isArray(images) ? images.filter(s => typeof s === 'string') : [], created: now, lastModified: now };
+      const newCol = { id: makeId(), name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags: Array.isArray(tags) ? Array.from(new Set(tags.filter(t => typeof t === 'string'))) : [], images: Array.isArray(images) ? storeCollectionImages(images.filter(s => typeof s === 'string')) : [], created: now, lastModified: now };
       cols.push(newCol);
       saveCollections(cols);
       try {
@@ -574,7 +615,7 @@ app.delete('/api/collections/:id', oneAtATime(async (req, res) => {
     if (idx === -1) return res.status(404).json({ success: false, error: 'Not found' });
     const removed = cols.splice(idx, 1)[0];
     saveCollections(cols);
-    res.json({ success: true, deleted: removed });
+    res.json({ success: true, deleted: toCollectionView(removed) });
   } catch (e) {
     sendCollectionsError(res, e, 'Failed to delete collection');
   }
@@ -3055,6 +3096,7 @@ function restoreCollections(incoming, strategy, errors) {
     for (const entry of incoming) {
       try {
         const collection = sanitizeRestoredCollection(entry);
+        collection.images = storeCollectionImages(collection.images);
         byId.set(collection.id, collection);
       } catch (e) {
         if (!(e instanceof CollectionValidationError)) throw e;
