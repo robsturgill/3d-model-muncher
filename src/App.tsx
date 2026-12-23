@@ -1421,6 +1421,14 @@ function AppContent() {
             </AlertDialogDescription>
 
             <div className="mt-2 text-sm">
+              <h3 className="text-lg font-semibold mb-2">Before you save anything: pictures are stored differently</h3>
+              <p className="mb-4">
+                Saving a model now moves its pictures out of <code>munchie.json</code> into a <code>.munchie_media</code> folder
+                in your models directory. Earlier versions of the app cannot show pictures moved this way. Back up first,
+                and include that folder if you copy your library yourself. Settings → Backup can convert the whole library
+                and undo that conversion.
+              </p>
+
               <h3 className="text-lg font-semibold mb-2">v0.18.x — Release updates</h3>
               <ul className="list-disc pl-5 list-outside space-y-1.5">
                 <li><strong>Groups inside collections</strong> — Open a collection, select a set of variants, and bundle them into a named group. The group shows as one expandable row, so a collection full of scaled copies of the same model stays readable. Groups can be renamed, and ungrouping keeps every model in the collection.</li>

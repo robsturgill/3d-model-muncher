@@ -77,12 +77,13 @@ These are plain CommonJS modules — no compilation step, require directly from 
 - **Never rebuild the whole index after a write.** Any code that writes or deletes a sidecar or model file calls `modelIndex.refresh(sidecarPath)`; after bulk work on unknown files (scan, restore) `await modelIndex.sync(root)` before responding. `tests/server/index-writes.test.ts` enforces this.
 - `refresh` and each step of `sync` read the disk and apply it in one tick, so they can overlap with other writes. Keep it that way: no `await` between reading a sidecar and writing it back.
 - Files added, edited or removed outside the app show up after a scan, `POST /api/rebuild-index` or a restart, not on the next write.
-- Collection create, update and delete yield while they update sidecars, so they run one at a time (`oneAtATime`).
+- Collection create, update and delete can yield (member checks), so they run one at a time (`oneAtATime`).
+- Only `.munchie_media` is skipped. Other dot folders are listed, as earlier versions did. The index, the picture reference check, backup and conversion must agree on which folders hold models.
 - **Index cache:** `data/index-cache.json` (override: `MUNCHIE_INDEX_CACHE`), written only by the real server, atomically, about 2 s after a change. At startup a sidecar is re-read only if its size or mtime differs or its model file appeared or vanished. It is safe to delete. A damaged cache, one from another models folder or from different entry-building code is ignored and the index is built from disk. A change made outside the app that keeps both size and mtime is only seen by `POST /api/rebuild-index`.
 
 #### Performance (measured)
 
-Synthetic STL libraries with small (v2) sidecars on a virtiofs share, 4 cores, `3d-model-muncher-review/d1/s4-bench.mjs`. "Before" is commit 1aaecc3. Times in ms.
+Synthetic STL libraries with small (v2) sidecars on a virtiofs share, 4 cores. "Before" is commit 1aaecc3. Times in ms.
 
 | | 2k before | 2k | 10k before | 10k | 20k before | 20k |
 |---|---|---|---|---|---|---|
@@ -90,8 +91,6 @@ Synthetic STL libraries with small (v2) sidecars on a virtiofs share, 4 cores, `
 | Start, warm cache | 617 | 313 | 1826 | 513 | 3342 | 721 |
 | Upload one model | 349 | 16 | 1508 | 15 | 3107 | 16 |
 | Create a collection (1 model) | 608 | 18 | 2889 | 22 | 5708 | 23 |
-| Add 500 models to it | 1814 | 742 | 3818 | 999 | 6903 | 758 |
-| Delete that collection | 1148 | 733 | 3559 | 1227 | 6022 | 756 |
 | Delete one model | 308 | 9 | 1320 | 12 | 2731 | 32 |
 | Delete a model with pictures | 607 | 467 | 2876 | 1712 | 6144 | 3466 |
 | Scan, nothing new | 1410 | 840 | 6718 | 4135 | 30937 | 8287 |
@@ -99,14 +98,14 @@ Synthetic STL libraries with small (v2) sidecars on a virtiofs share, 4 cores, `
 
 - With 10k v1 sidecars (60 KB each): warm start 2428 → 514, upload 1911 → 16, scan 26552 → 4859, peak memory 1481 → 247 MB.
 - Memory with small sidecars, end of run: 10k 238 → 246 MB, 20k 248 → 387 MB (peak 365 → 387).
-- Collection changes cost file writes per model changed, so 500 models depend on the disk (about 75 ms on local ext4 at 10k). On the share a single write was seen to stall for 0.3–0.5 s, and once a 500-model delete took 4.6 s.
+- Collection changes write `collections.json` only (under 40 ms for 500 members at 10k on local ext4).
 - Deleting a picture reads every sidecar once to check that nothing else uses it.
 
 #### Model ids
 
 The `id` stored in a sidecar is kept as-is, so existing API clients and `collections.json` keep working. Ids must be unique, though:
 
-- When several sidecars store the same id, the oldest (`created`, then shortest path) keeps it; the others are listed as `<id>~<8 hex chars of md5(relative sidecar path)>`. The suffix is deterministic, and building the index never writes to disk.
+- When several sidecars store the same id, the one that already has it keeps it (remembered in the index cache), so a later copy cannot take it over. With no history (first build, cache deleted) it is the oldest (`created`, then shortest path); the others are listed as `<id>~<8 hex chars of md5(relative sidecar path)>`. The suffix is deterministic, and building the index never writes to disk.
 - The suffixed id is persisted when the app next writes that sidecar (save, regenerate, joining a collection), via `modelIndex.resolveId(path, storedId)`. **Any new code that writes a sidecar must do the same**, and code that compares a sidecar's id against `collections.json` must compare the resolved one.
 - Upload names a new model after its file; if that id is taken it stores the suffixed form (`idForNewModel`).
 - Regenerate keeps a sidecar's existing id.
@@ -154,11 +153,12 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - A **group** is nested inside one collection and is presentational only (name + description). A model may belong to at most one group per collection.
 - **`modelIds` is authoritative.** `POST /api/collections` rejects a `groups` array referencing a model that is not in `modelIds` (400) rather than adding it. Omitting `groups` prunes group membership to match `modelIds`; omitting `modelIds` preserves the stored membership.
 - Empty groups are retained so a group that loses its last member keeps its name; the UI renders them with an empty state. **Empty collections are allowed too**, everywhere: create, update, "remove selected", and restore (the server and `CollectionEditDrawer`/`CollectionGroupDrawer` agree).
-- **Input is validated before anything is read or written** (`checkCollectionFields`, `validateRestoredCollections` in `server.js`): name required (≤500 chars), `modelIds`/`tags`/`images` lists of non-empty strings (caps: 100000 members, 200 tags, 50 images, 10000 collections per backup), description ≤5000. Bad input gets a 400 and no write. Restore (`stored: true`) keeps the type and structure checks but not the size limits or the unique-id rule, so anything an earlier version stored can come back. On update, omitted `category`/`tags`/`images` stay unchanged.
+- **Input is validated before anything is read or written** (`checkCollectionFields`, `validateRestoredCollections` in `server.js`): name required (≤500 chars), `modelIds`/`tags`/`images` lists of non-empty strings (caps: 100000 members, 200 tags, 50 images, 10000 collections per backup), description ≤5000. Bad input gets a 400 and no write. On update the size limits apply only to fields that differ from what is stored. Restore (`stored: true`) keeps the type and structure checks but not the size limits or the unique-id rule, so anything an earlier version stored can come back. On update, omitted `category`/`tags`/`images` stay unchanged.
 - **Ids are unique.** Collection ids are made by the server (re-drawn on a clash); a client cannot create one by sending an id (unknown id → 404). Duplicate group ids are renamed (`g`, `g-2`, …) deterministically on write and on read. Duplicates already in a loaded file are never dropped or rewritten: `GET`/`POST /api/collections` return `warnings` (`duplicate_collection_id`, `duplicate_group_id`), update/delete act on the first match only.
 - **Restore** (`server-utils/backup.js` `restore`): the backup's collections are validated, then written through `collectionStore.write` to the shared `COLLECTIONS_FILE` path (atomic, `.bak` kept) before any sidecar is touched, so a bad payload or a damaged `collections.json` fails the whole restore with nothing written (pictures it wrote are removed again). It writes nothing about collections into sidecars and never changes `hidden`. A spooled upload or half-written index cache left by a killed process is removed at the next start (`removeLeftovers`).
+- **A missing `collections.json` with `.bak` versions beside it is damage**, not an empty list. Tests that reset the file must remove those too.
 - **Unknown member ids are reported, not skipped silently.** If an added id is not in the index, the server rescans the library once (the model may have been added outside the app). Ids that still match nothing are stored and returned as `unresolvedModelIds`.
-- **Deleting a model** (`DELETE /api/models/delete`, `POST /api/delete-models`) updates the index and prunes its id from every collection's `modelIds`, `groups[].modelIds` and `coverModelId`. Files removed outside the app are not pruned.
+- **Deleting a model** (`DELETE /api/models/delete`, `POST /api/delete-models`) updates the index and prunes its id from every collection's `modelIds`, `groups[].modelIds` and `coverModelId`. Files removed outside the app are not pruned. If the index is out of date the disk is read again first; a model with no file left to delete is reported as an error and keeps its collections.
 - **Read paths must not normalize.** `loadCollections()` returns stored data verbatim; `toCollectionView()` shapes responses without persisting, and group ids are minted on write only. Normalizing on read made a write to one collection rewrite every other collection on disk, and made `GET` non-idempotent.
 - Cover precedence: `collection.images[0]` → `coverModelId` thumbnail → collage of member thumbnails → folder placeholder.
 
@@ -171,8 +171,8 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
 - `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline raster images (never HTML or SVG) and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
-- `GET /api/migration/dry-run`, `POST /api/migration/start` (`{ confirm: true }`, 202), `GET /api/migration/status`, `POST /api/migration/rollback` — see `migration.js`. Start and rollback answer 409 while another such operation or a restore runs, as does backup.
-- While a restore or a migration rollback runs, `POST /api/save-model` answers 409 and unused pictures are not cleaned up.
+- `GET /api/migration/dry-run`, `POST /api/migration/start` (`{ confirm: true }`, 202), `GET /api/migration/status`, `POST /api/migration/rollback` (`{ confirm: true }`) — see `migration.js`. Start and rollback answer 409 while another such operation or a restore runs, as does backup.
+- While a restore or a migration rollback runs, save, scan, regenerate, upload and both delete routes answer 409, and unused pictures are not cleaned up. Put `notWhileRewriting` on any new route that writes or deletes models.
 - **The listing is lightweight** (`thumbnailUrl`, no picture data). A view that needs pictures or `userDefined` must fetch `/api/load-model`, not the raw sidecar under `/models/`, and must not keep an older copy after the model changes.
 - `GET /api/model-errors` — sidecars that exist but are damaged, so not in `/api/models`. Shown in a banner above the grid.
 - `POST /api/rebuild-index` — forces a full rescan and index rebuild without a server restart.
@@ -201,6 +201,14 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - Component tests live in `tests/components/`.
 - Tests use an isolated collections file (`data/collections.test.json`) and per-worker config files (`data/config.vitest-*.json`) to prevent interference during parallel runs.
 - Server/API tests are in `tests/server/`.
+- `vitest.global-setup.ts` gives each run its own temp folder and removes it; `vitest.setup.ts` points the server at an empty library until a test picks one.
+
+### Rules for writing user data
+
+- A sidecar that is about to be rewritten is read with `readSidecarForRewrite`: a damaged one is left alone (save-model answers 409).
+- Regenerate and upload keep user fields through `keepUserFields` (including name, designer, G-code data and `created`).
+- Sidecars are replaced through a temporary file and rename, never written in place (conversion snapshots are hard links).
+- A list entry has no picture arrays. The drawer only allows editing once the full model has loaded.
 
 ### Docker
 

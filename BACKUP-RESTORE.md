@@ -24,16 +24,17 @@ Back up and restore your model metadata (tags, notes, print status, etc.): every
 
 (`COLLECTIONS_FILE`, if set, is the file backed up and restored instead of `data/collections.json`.)
 
-A backup's collections are checked as a whole before anything is changed. Each needs a name and a text id; `modelIds` and `tags` must be lists of text; a group may hold only members of its collection, and each member in one group only. Empty collections and empty groups are valid. The size limits that apply when saving are not applied to a backup, because earlier versions had none: long names, descriptions and tags are restored as they are, blank tags and pictures are left out, and a repeated id is kept and reported. If anything fails, the whole restore is refused with an error (HTTP 400) and nothing is written: no metadata file, no collections, no picture. Collections are replaced in one atomic write after the old file is kept as `collections.json.bak` (and in `data/backups/pre-restore-<date>/`), then the metadata files follow. `merge` replaces the stored collection with the same id and keeps the rest; where an id is repeated, entries are matched in order, none is dropped, and the result lists a `duplicate_collection_id` warning. Restored members leave the grid at once (membership is computed from `collections.json`). A damaged `collections.json` is never written over (HTTP 500): repair it or copy `collections.json.bak` over it, then restore again.
+A backup's collections are checked as a whole before anything is changed. Each needs a name and a text id; `modelIds` and `tags` must be lists of text; a group may hold only members of its collection, and each member in one group only. Empty collections and empty groups are valid. The size limits that apply when saving are not applied to a backup, because earlier versions had none: long names, descriptions and tags are restored as they are, blank tags and pictures are left out, and a repeated id is kept and reported. If one of these checks fails, or the backup holds a damaged file entry, the whole restore is refused with an error (HTTP 400) and nothing is written: no metadata file, no collections, no picture. A write that fails later (disk full, no permission) is different: the restore carries on, reports itself as incomplete and lists each file, and what it replaced is in `data/backups/pre-restore-<date>/`. Collections are replaced in one atomic write after the old file is kept as `collections.json.bak` (and in `data/backups/pre-restore-<date>/`), then the metadata files follow. `merge` replaces the stored collection with the same id and keeps the rest; where an id is repeated, entries are matched in order, none is dropped, and the result lists a `duplicate_collection_id` warning. Restored members leave the grid at once (membership is computed from `collections.json`). A damaged `collections.json` is never written over (HTTP 500): repair it or copy `collections.json.bak` over it, then restore again.
 
 Restoring never changes the "hidden" flag of a model: it comes back exactly as the backup holds it. Backups made before collection membership was computed may hold `hidden: true` on collection members; those stay hidden until you un-hide them (after removing them from their collections).
 
 ## What a Restore Does
 
-- Writes the pictures first, then the metadata files, then collections.
-- With **Hash Match**, identical models in different folders each get their own metadata back.
+- Writes the pictures first, then the collections, then the metadata files.
+- With **Hash Match**, identical models in different folders each get their own metadata back. An identical copy that has notes, tags or pictures of its own is not written over; it is listed as skipped.
 - Keeps everything it replaces in `data/backups/pre-restore-<date>/`: the old metadata files (`files/`), the old `collections.json`, and pictures no model uses any more (`media/`). The app never deletes these folders.
 - Refuses an incomplete or damaged backup file before changing any metadata.
+- Says which damaged files the backup had to leave out.
 - Reports pictures that a restored file refers to but that neither the backup nor your library has.
 - A picture left unused is only moved away if every metadata file can be read. One damaged file stops that step, leaving extra pictures behind (nothing is lost).
 
@@ -85,13 +86,17 @@ Picture files are named after their content, so models with the same picture sha
 
 Keep the `pre-migrate-*` folders for at least 30 days. The app never deletes them.
 
+- Undo leaves a file as it is, and says so, if its saved copy is missing or damaged.
+- A saved copy belongs to the models folder path it was made from. If you move the library, move it back to undo.
+- If `collections.json` disappears while `collections.json.bak` files remain, the app treats it as damaged. Copy the `.bak` over it to get your collections back, or delete the `.bak` and `.pre-upgrade` files too to start with none.
+
 ### API
 | Request | Does |
 |---|---|
 | `GET /api/migration/dry-run` | The report; changes nothing |
 | `POST /api/migration/start` with `{"confirm": true}` | Starts in the background |
 | `GET /api/migration/status` | Progress and the saved snapshots |
-| `POST /api/migration/rollback` | Undoes the newest conversion |
+| `POST /api/migration/rollback` with `{"confirm": true}` | Undoes the newest conversion |
 | `GET /api/model-errors` | Damaged metadata files |
 
 The former `POST /api/migrate-images` has been removed.
