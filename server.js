@@ -12,6 +12,7 @@ const modelIndex = require('./server-utils/modelIndex');
 const modelQuery = require('./server-utils/modelQuery');
 const imageExtractor = require('./server-utils/imageExtractor');
 const hiddenUpgrade = require('./server-utils/hiddenUpgrade');
+const crypto = require('crypto');
 const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
@@ -2982,29 +2983,87 @@ app.post('/api/backup-munchie-files', async (req, res) => {
   }
 });
 
+/**
+ * A collection from a backup file, made safe to store: what can be repaired is,
+ * and an entry that is not a collection at all throws.
+ */
+function sanitizeRestoredCollection(entry) {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new CollectionValidationError('not a collection');
+  const name = typeof entry.name === 'string' ? entry.name.trim() : '';
+  if (!name) throw new CollectionValidationError('it has no name');
+  if (entry.modelIds !== undefined && !Array.isArray(entry.modelIds)) {
+    throw new CollectionValidationError(`"${name}": modelIds is not a list`);
+  }
+  const modelIds = uniqueStringArray(entry.modelIds);
+  const clip = value => (typeof value === 'string' ? value.slice(0, MAX_GROUP_TEXT_LENGTH) : '');
+
+  // Each member may be in one group only, and only members can be grouped
+  const ungrouped = new Set(modelIds);
+  const groups = (Array.isArray(entry.groups) ? entry.groups : [])
+    .filter(group => group && typeof group === 'object')
+    .slice(0, MAX_GROUPS_PER_COLLECTION)
+    .map(group => ({
+      id: normalizeGroupId(group.id),
+      name: clip(group.name).trim() || 'Untitled group',
+      description: clip(group.description),
+      modelIds: uniqueStringArray(group.modelIds).filter(id => ungrouped.delete(id)).slice(0, MAX_MODELS_PER_GROUP),
+    }));
+
+  const collection = {
+    ...entry,
+    // Derived from the content, so restoring the same backup again does not duplicate it
+    id: typeof entry.id === 'string' && entry.id.trim()
+      ? entry.id
+      : `col-r-${crypto.createHash('md5').update(JSON.stringify([name, modelIds])).digest('hex').slice(0, 12)}`,
+    name,
+    description: typeof entry.description === 'string' ? entry.description : '',
+    modelIds,
+    groups,
+    category: typeof entry.category === 'string' ? entry.category : '',
+    tags: uniqueStringArray(entry.tags),
+    images: uniqueStringArray(entry.images),
+  };
+  if (!modelIds.includes(collection.coverModelId)) delete collection.coverModelId;
+  return collection;
+}
+
 /** Merge or replace collections.json with those from a backup. */
 function restoreCollections(incoming, strategy, errors) {
   const counts = { restored: 0, skipped: 0, strategy };
+  const report = error => errors.push({ originalPath: 'collections.json', error });
   try {
-    const existing = loadCollections();
-    let next = [];
-    if (strategy === 'replace') {
-      next = incoming;
-    } else {
-      // merge by id (prefer backup for matching IDs), append new ones
-      const byId = new Map(existing.map(c => [c && c.id, c]).filter(([k]) => typeof k === 'string' && k));
-      for (const c of incoming) {
-        if (c && typeof c.id === 'string' && c.id) byId.set(c.id, c);
-        else next.push({ ...c, id: makeId() }); // no id, assign one to avoid collisions
+    const byId = new Map();
+    for (const entry of incoming) {
+      try {
+        const collection = sanitizeRestoredCollection(entry);
+        byId.set(collection.id, collection);
+      } catch (e) {
+        if (!(e instanceof CollectionValidationError)) throw e;
+        counts.skipped++;
+        report(`Collection not restored: ${e.message}`);
       }
-      next = [...new Set(next.concat(Array.from(byId.values()).filter(Boolean)))];
+    }
+    // A backup with nothing usable in it must not empty the stored collections
+    if (incoming.length > 0 && byId.size === 0) return counts;
+
+    let next;
+    if (strategy === 'replace') {
+      next = Array.from(byId.values());
+    } else {
+      // merge by id (the backup wins), append new ones
+      next = loadCollections().map(current => {
+        const restored = byId.get(current.id);
+        byId.delete(current.id);
+        return restored || current;
+      });
+      next.push(...byId.values());
     }
     saveCollections(next);
     counts.restored = next.length;
   } catch (e) {
     counts.skipped = incoming.length;
     console.warn('Failed to restore collections from backup:', e && e.message ? e.message : e);
-    errors.push({ originalPath: 'collections.json', error: 'Failed to restore collections: ' + (e && e.message ? e.message : e) });
+    report('Failed to restore collections: ' + (e && e.message ? e.message : e));
   }
   return counts;
 }
@@ -3059,6 +3118,11 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
     const { hiddenIsManual, ...restored } = results;
     results = restored;
     applyRestoredHidden(path.resolve(modelsDir), results, hiddenIsManual);
+    if (results.collections?.restored > 0) {
+      // Say which restored members have no model here
+      const unresolved = await recordMembers(uniqueStringArray(loadCollections().flatMap(c => c.modelIds || [])));
+      if (unresolved.length > 0) results.collections.unresolvedModelIds = unresolved;
+    }
     const summary = `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors` +
       (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '');
     res.json({

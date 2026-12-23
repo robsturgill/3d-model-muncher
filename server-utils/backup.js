@@ -442,6 +442,8 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
         console.warn('[restore] Could not keep the previous collections.json:', e.message);
       }
       results.collections = restoreCollections(renameMedia(collections, renamed), results.errors);
+    } else if (collections !== undefined && collections !== null) {
+      results.errors.push({ originalPath: 'collections.json', error: 'The collections in this backup are not a list' });
     }
   } finally {
     // Leave no orphans: discard unused pictures this restore wrote, and move
