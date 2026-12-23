@@ -288,6 +288,9 @@ async function planTargets(files, modelsRoot, strategy, computeMD5) {
     const target = inLibrary(originalPath);
     if (!target) {
       plan[i] = { reason: 'Not a sidecar path inside the models folder' };
+    } else if (claimed.has(target)) {
+      // A second write would replace the copy kept of what was there before
+      plan[i] = { reason: 'Another entry in this backup restores to the same file' };
     } else if (strategy === 'force') {
       assign(i, target, 'Force restore to original path');
     } else if (strategy === 'path-match') {

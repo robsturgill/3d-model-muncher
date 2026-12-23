@@ -300,8 +300,11 @@ function requireStringList(value, label, max, maxEntryLength) {
  * `modelIds` is left out of the result when the input has none, so an update can
  * tell "leave membership alone" from "clear it". Empty collections and empty
  * groups are valid. Throws CollectionValidationError.
+ *
+ * `stored` is for data the app already holds (a backup): earlier versions set no
+ * size limits and allowed blank tags and pictures, so those are not refused.
  */
-function checkCollectionFields(input) {
+function checkCollectionFields(input, { stored = false } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new CollectionValidationError('A collection must be an object');
   if (input.coverModelId !== undefined && input.coverModelId !== null && typeof input.coverModelId !== 'string') {
     throw new CollectionValidationError('coverModelId must be a string');
@@ -309,12 +312,16 @@ function checkCollectionFields(input) {
   if (input.groups !== undefined && input.groups !== null && !Array.isArray(input.groups)) {
     throw new CollectionValidationError('groups must be an array when provided');
   }
+  const limit = max => (stored ? Infinity : max);
+  const withoutBlanks = list => (stored && Array.isArray(list)
+    ? list.filter(entry => typeof entry !== 'string' || entry.trim() !== '')
+    : list);
   const fields = {
-    name: requireText(input.name, 'Name', MAX_COLLECTION_NAME_LENGTH, { required: true }),
-    description: requireText(input.description, 'description', MAX_COLLECTION_DESCRIPTION_LENGTH),
-    category: requireText(input.category, 'category', MAX_COLLECTION_NAME_LENGTH),
-    tags: requireStringList(input.tags, 'tags', MAX_COLLECTION_TAGS, MAX_COLLECTION_TAG_LENGTH),
-    images: requireStringList(input.images, 'images', MAX_COLLECTION_IMAGES),
+    name: requireText(input.name, 'Name', limit(MAX_COLLECTION_NAME_LENGTH), { required: true }),
+    description: requireText(input.description, 'description', limit(MAX_COLLECTION_DESCRIPTION_LENGTH)),
+    category: requireText(input.category, 'category', limit(MAX_COLLECTION_NAME_LENGTH)),
+    tags: requireStringList(withoutBlanks(input.tags), 'tags', limit(MAX_COLLECTION_TAGS), limit(MAX_COLLECTION_TAG_LENGTH)),
+    images: requireStringList(withoutBlanks(input.images), 'images', limit(MAX_COLLECTION_IMAGES)),
   };
   if (input.modelIds !== undefined) fields.modelIds = requireStringList(input.modelIds, 'modelIds', MAX_MODELS_PER_COLLECTION);
   return fields;
@@ -322,20 +329,18 @@ function checkCollectionFields(input) {
 
 /**
  * A backup's collections, checked as a whole: the first fault refuses all of
- * them. Each needs a string id, ids must be unique, and groups follow the same
- * rules as on save. Returns what is safe to store.
+ * them. Each needs a name and a string id, and groups follow the same rules as
+ * on save. A repeated id is kept, as loading keeps it (and warns). Returns what
+ * is safe to store.
  */
 function validateRestoredCollections(incoming) {
   if (!Array.isArray(incoming)) throw new CollectionValidationError('The collections in this backup are not a list');
   if (incoming.length > MAX_COLLECTIONS) throw new CollectionValidationError(`A backup cannot hold more than ${MAX_COLLECTIONS} collections`);
-  const seen = new Set();
   return incoming.map((entry, i) => {
     const where = `Collection ${i + 1}${entry && typeof entry.name === 'string' ? ` ("${entry.name.slice(0, 40)}")` : ''}`;
     try {
-      const fields = checkCollectionFields(entry);
+      const fields = checkCollectionFields(entry, { stored: true });
       if (typeof entry.id !== 'string' || !entry.id.trim()) throw new CollectionValidationError('it has no id');
-      if (seen.has(entry.id)) throw new CollectionValidationError(`the id "${entry.id}" is used by another collection in the backup`);
-      seen.add(entry.id);
       const modelIds = fields.modelIds || [];
       const collection = {
         ...entry,
@@ -3149,18 +3154,18 @@ function restoreCollections(incoming, strategy) {
   if (strategy === 'replace') {
     next = incoming.map(collection => ({ ...collection, images: storeCollectionImages(collection.images) }));
   } else {
-    // merge by id (the backup wins). A stored collection with a repeated id keeps
-    // its place and content: only the first of them is replaced, none is dropped.
-    const byId = new Map(incoming.map(collection => [collection.id, { ...collection, images: storeCollectionImages(collection.images) }]));
-    next = current.map(stored => {
-      const restored = byId.get(stored.id);
-      byId.delete(stored.id);
-      return restored || stored;
-    });
-    next.push(...byId.values());
+    // merge by id (the backup wins). A repeated id is matched up in order: the
+    // first restored one replaces the first stored one, and none is dropped.
+    const byId = new Map();
+    for (const collection of incoming) {
+      if (!byId.has(collection.id)) byId.set(collection.id, []);
+      byId.get(collection.id).push({ ...collection, images: storeCollectionImages(collection.images) });
+    }
+    next = current.map(stored => byId.get(stored.id)?.shift() || stored);
+    next.push(...[...byId.values()].flat());
   }
   saveCollections(next);
-  const warnings = collectionWarnings(current);
+  const warnings = collectionWarnings(next);
   if (warnings.length > 0) counts.warnings = warnings;
   return counts;
 }
