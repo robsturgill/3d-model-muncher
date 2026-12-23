@@ -3461,19 +3461,36 @@ app.get(/^(?!\/api|\/models).*$/, (req, res) => {
   res.sendFile(path.join(__dirname, 'build', 'index.html'));
 });
 
+/**
+ * Delete what a killed process left behind: spooled backup uploads, which can be
+ * as large as a backup, and half-written index caches.
+ */
+function removeLeftovers(uploadDirs, indexCache) {
+  const remove = file => { try { fs.unlinkSync(file); } catch (e) { console.warn('[startup] Could not remove', file, e.message); } };
+  const list = dir => { try { return fs.readdirSync(dir); } catch { return []; } };
+  for (const dir of uploadDirs) for (const name of list(dir)) remove(path.join(dir, name));
+  const prefix = `${path.basename(indexCache)}.`;
+  for (const name of list(path.dirname(indexCache))) {
+    if (name.startsWith(prefix) && name.endsWith('.tmp')) remove(path.join(path.dirname(indexCache), name));
+  }
+}
+
 if (require.main === module) {
+  const indexCache = process.env.MUNCHIE_INDEX_CACHE || path.join(process.cwd(), 'data', 'index-cache.json');
   // Build the in-memory model index before accepting requests. The cache file
   // spares re-reading unchanged sidecars; deleting it is always safe.
   try {
     const absoluteModelsPath = getAbsoluteModelsPath();
-    modelIndex.configureCache(process.env.MUNCHIE_INDEX_CACHE || path.join(process.cwd(), 'data', 'index-cache.json'));
+    modelIndex.configureCache(indexCache);
     modelIndex.loadIndex(absoluteModelsPath);
     upgradeLibrary();
   } catch (e) {
     console.warn('[startup] Failed to build model index:', e.message);
   }
 
-  app.listen(PORT, () => {
+  app.listen(PORT, (error) => {
+    // Only once the port is ours: another instance may be using these files
+    if (!error) removeLeftovers([path.join(getBackupRoot(), '.uploads')], indexCache);
     console.log(`3D Model Muncher backend API running on port ${PORT}`);
     console.log(`Frontend served from build directory`);
   });
