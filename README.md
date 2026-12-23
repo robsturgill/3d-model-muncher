@@ -30,6 +30,8 @@ Organize, search, and preview your 3D printing models with an intuitive interfac
 5. **Manage**: Edit details, track print status, bulk edit multiple models
 6. **Collect**: Select models and create a collection, then open it and group variants together under one expandable row
 
+Files you add, change or remove in `models/` outside the app appear after a scan or a restart. To start quickly with large libraries, the server keeps a list of models in `data/index-cache.json`; it is safe to delete and is rebuilt on the next start.
+
 ### Collections and groups
 
 A **collection** is a named set of models that lives across the whole library: it appears in the sidebar's Collection filter, hides its members from the main grid, and carries its own category, tags, and cover image. Set a cover by uploading one in the collection's edit drawer; without one, the cover is a collage of the first few members' thumbnails.
