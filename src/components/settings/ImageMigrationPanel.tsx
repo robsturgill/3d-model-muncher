@@ -46,6 +46,7 @@ interface Snapshot {
   converted: number;
   canUndo: boolean;
   interrupted: boolean;
+  journalDamaged?: boolean;
 }
 
 const POLL_MS = 1000;
@@ -87,6 +88,7 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
   const [report, setReport] = useState<DryRunReport | null>(null);
   const [job, setJob] = useState<Job | null>(null);
   const [snapshots, setSnapshots] = useState<Snapshot[]>([]);
+  const [unreadableRuns, setUnreadableRuns] = useState<string[]>([]);
   const [busy, setBusy] = useState<'checking' | 'starting' | 'undoing' | null>(null);
   const [confirming, setConfirming] = useState<'convert' | 'undo' | null>(null);
   const [message, setMessage] = useState('');
@@ -99,6 +101,7 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
     const data = await request('/api/migration/status');
     setJob(data.job);
     setSnapshots(data.snapshots ?? []);
+    setUnreadableRuns(data.unreadableRuns ?? []);
     const running = data.job?.state === 'running';
     if (wasRunning.current && !running) {
       setReport(null);
@@ -161,6 +164,8 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
     if (data.missing?.length) notes.push(`${data.missing.length} were not found and were skipped. Run Undo again if they come back.`);
     if (data.replaced?.length) notes.push(`${data.replaced.length} now belong to a different model file and were left as they are.`);
     if (data.errors?.length) notes.push(`${data.errors.length} could not be restored. Run Undo again.`);
+    if (data.unusable?.length) notes.push(`${data.unusable.length} have a missing or damaged saved copy and were left as they are.`);
+    if (data.untracked) notes.push(`${data.untracked} converted file(s) are no longer listed in the record of the conversion and were not undone; their copies are in data/backups/${data.snapshot}/files.`);
     setMessage(notes.join(' '));
     setReport(null);
     await refresh();
@@ -274,6 +279,13 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
 
       {message && <p className="text-sm" data-testid="migration-message">{message}</p>}
       {error && <p className="text-sm text-destructive" role="alert">{error}</p>}
+
+      {(unreadableRuns.length > 0 || snapshots.some((s) => s.journalDamaged)) && (
+        <p className="text-sm text-destructive" role="alert">
+          The record of an earlier conversion is damaged ({[...unreadableRuns, ...snapshots.filter((s) => s.journalDamaged).map((s) => s.name)].join(', ')}),
+          so it cannot be undone completely. The saved copies are still in data/backups/.
+        </p>
+      )}
 
       {snapshots.length > 0 && (
         <p className="text-xs text-muted-foreground">

@@ -20,16 +20,25 @@ function isInside(root, target) {
 function writeFileAtomic(target, content) {
   const tmp = `${target}.tmp`;
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, target);
+  replaceThrough(tmp, target, () => fs.writeFileSync(tmp, content));
+}
+
+// A write that fails (disk full) must not leave half a file behind
+function replaceThrough(tmp, target, fill) {
+  try {
+    fill();
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* nothing partial to remove */ }
+    throw e;
+  }
 }
 
 /** As writeFileAtomic, copying another file. */
 function copyFileAtomic(source, target) {
   const tmp = `${target}.tmp`;
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.copyFileSync(source, tmp);
-  fs.renameSync(tmp, target);
+  replaceThrough(tmp, target, () => fs.copyFileSync(source, tmp));
 }
 
 /**
@@ -45,21 +54,35 @@ function makeYielder(ms = 15) {
   };
 }
 
+// A volume's own recovery folder, usually readable by root only. The model
+// list reads it when it can, so everything else does too.
+const isClosedLostAndFound = (dir, error) =>
+  path.basename(dir) === 'lost+found' && (error.code === 'EACCES' || error.code === 'EPERM');
+
 /**
  * Every sidecar under `root`.
  * @param {string} root
- * @param {{ skip?: (fullPath: string, name: string) => boolean }} [options]
- *   `skip` leaves a directory out
+ * @param {{ skip?: (fullPath: string, name: string) => boolean, onError?: (dir: string, error: Error) => void }} [options]
+ *   `skip` leaves a directory out; `onError` takes one that cannot be read,
+ *   which otherwise ends the walk
  */
 async function* walkSidecars(root, options = {}) {
   const pending = [root];
   while (pending.length > 0) {
     const dir = pending.pop();
-    const entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch (e) {
+      if (isClosedLostAndFound(dir, e)) continue;
+      if (!options.onError || dir === root) throw e;
+      options.onError(dir, e);
+      continue;
+    }
     for (const entry of entries) {
       const full = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (entry.name === 'lost+found' || entry.name === '.munchie_media') continue;
+        if (entry.name === '.munchie_media') continue;
         if (!options.skip || !options.skip(full, entry.name)) pending.push(full);
       } else if (isSidecarName(entry.name)) {
         yield full;
@@ -72,6 +95,7 @@ module.exports = {
   sha256,
   isSidecarName,
   isInside,
+  isClosedLostAndFound,
   writeFileAtomic,
   copyFileAtomic,
   makeYielder,

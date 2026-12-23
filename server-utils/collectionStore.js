@@ -56,7 +56,11 @@ function readText(file) {
 /** @returns {object[]} the stored collections; empty if there is no file yet */
 function read(file) {
   const raw = readText(file);
-  if (raw === null) return [];
+  if (raw === null) {
+    // Nor do they delete it
+    if (backupFiles(file).length > 0) throw new CollectionsUnreadable(file, 'the file is missing');
+    return [];
+  }
   if (!raw.trim()) {
     // Our writes never leave an empty file, so with history behind it this is damage
     if (backupFiles(file).length > 0) throw new CollectionsUnreadable(file, 'the file is empty');
@@ -70,6 +74,10 @@ function read(file) {
 }
 
 function keepPrevious(file) {
+  // Already kept by a save that then failed: rotating again would only push
+  // older versions out
+  const newest = backupName(file, 0);
+  if (fs.existsSync(newest) && fs.readFileSync(newest).equals(fs.readFileSync(file))) return;
   for (let age = BACKUP_COUNT - 1; age > 0; age--) {
     const newer = backupName(file, age - 1);
     if (fs.existsSync(newer)) fs.renameSync(newer, backupName(file, age));

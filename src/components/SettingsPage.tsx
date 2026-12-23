@@ -1623,12 +1623,13 @@ export function SettingsPage({
 
       const result = await response.json();
 
-      if (!result.success) {
+      // A partly failed restore has a summary, and has changed files
+      if (!result.success && !result.summary) {
         throw new Error(result.error || 'Restore failed');
       }
 
-      setSaveStatus('saved');
-      setStatusMessage(`Restore completed: ${result.summary}`);
+      setSaveStatus(result.success ? 'saved' : 'error');
+      setStatusMessage(result.success ? `Restore completed: ${result.summary}` : result.error);
       console.log('Restore results:', result);
       await reloadModels();
     } catch (error) {

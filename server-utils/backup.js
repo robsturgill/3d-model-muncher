@@ -66,7 +66,11 @@ async function createBackup({ modelsRoot, collectionsFile, backupRoot, output, t
     const yieldNow = makeYielder();
     yield `{"version":"1.1.0","layout":"lines","timestamp":${JSON.stringify(timestamp)},"files":[\n`;
     let separator = '';
-    for await (const file of walkSidecars(modelsRoot, skipBackups)) {
+    const walkOptions = {
+      ...skipBackups,
+      onError: (dir) => summary.unreadable.push(path.relative(modelsRoot, dir).replace(/\\/g, '/')),
+    };
+    for await (const file of walkSidecars(modelsRoot, walkOptions)) {
       await yieldNow();
       const relativePath = path.relative(modelsRoot, file).replace(/\\/g, '/');
       let line;
@@ -152,7 +156,7 @@ function* recordsOf(backup) {
   if (!backup || !Array.isArray(backup.files)) throw new InvalidBackup('Invalid backup structure');
   for (const entry of backup.files) yield { type: 'file', entry };
   for (const entry of Array.isArray(backup.media) ? backup.media : []) yield { type: 'media', entry };
-  yield { type: 'end', collections: backup.collections };
+  yield { type: 'end', collections: backup.collections, unreadable: backup.unreadable };
 }
 
 class InvalidBackup extends Error {}
@@ -186,7 +190,7 @@ async function* fileRecords(file) {
       } else if (line.startsWith('],')) {
         const tail = JSON.parse(`{${line.slice(2)}`);
         complete = true;
-        yield { type: 'end', collections: tail.collections };
+        yield { type: 'end', collections: tail.collections, unreadable: tail.unreadable };
       } else if (line) {
         yield { type: section, entry: JSON.parse(line.endsWith(',') ? line.slice(0, -1) : line) };
       }
@@ -252,6 +256,18 @@ function modelFileFor(sidecar) {
   if (fs.existsSync(model)) return model;
   const upper = model.replace(/\.stl$/, '.STL');
   return upper !== model && fs.existsSync(upper) ? upper : null;
+}
+
+/** Whether this sidecar holds notes, tags or pictures of a model other than `id`. */
+function holdsOthersData(sidecar, id) {
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(sidecar, 'utf8'));
+  } catch (e) {
+    return e.code !== 'ENOENT'; // damaged: it may be all there is
+  }
+  if (!data || data.id === id) return false;
+  return !!(data.notes || data.tags?.length || data.userDefined?.images?.length || data.userDefined?.description);
 }
 
 /**
@@ -325,9 +341,13 @@ async function planTargets(files, modelsRoot, strategy, computeMD5) {
       }
     }
   }
+  const blocked = new Set();
   for (const i of open) {
-    const { hash } = files[i];
-    const match = hash && (byHash.get(hash) || []).find((m) => !claimed.has(m.sidecar));
+    const { hash, id } = files[i];
+    const free = hash ? (byHash.get(hash) || []).filter((m) => !claimed.has(m.sidecar)) : [];
+    // An identical copy with its own notes is another model, not this one moved
+    const match = free.find((m) => !holdsOthersData(m.sidecar, id));
+    if (free.length && !match) blocked.add(i);
     if (match) assign(i, match.sidecar, `Hash match: ${hash.substring(0, 8)}... -> ${path.basename(match.model)}`);
   }
 
@@ -338,7 +358,11 @@ async function planTargets(files, modelsRoot, strategy, computeMD5) {
     if (!claimed.has(target) && (fs.existsSync(target) || modelFileFor(target))) {
       assign(i, target, 'Path match (no hash match found)');
     } else {
-      plan[i] = { reason: 'No matching file found (hash or path)' };
+      plan[i] = {
+        reason: blocked.has(i)
+          ? 'The only matching model has notes, tags or pictures of its own'
+          : 'No matching file found (hash or path)',
+      };
     }
   }
   return plan;
@@ -365,7 +389,7 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
   const root = path.resolve(modelsRoot);
   const mediaDir = mediaStore.getMediaDir(root);
   const yieldNow = makeYielder();
-  const results = { restored: [], skipped: [], errors: [], missingImages: [], unusedPicturesMoved: 0, previousVersions: null };
+  const results = { restored: [], skipped: [], errors: [], missingImages: [], notInBackup: [], unusedPicturesMoved: 0, previousVersions: null };
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const previousDir = path.join(backupRoot, `pre-restore-${stamp}`);
   const keepPrevious = () => { results.previousVersions = path.basename(previousDir); };
@@ -381,8 +405,10 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
     for await (const record of open()) {
       await yieldNow();
       if (record.type === 'file') {
-        const { originalPath, hash } = record.entry || {};
-        files.push({ originalPath, hash });
+        const { originalPath, hash, content } = record.entry || {};
+        // Found before anything but pictures is written
+        if (typeof originalPath !== 'string') throw new InvalidBackup('The backup holds a damaged file entry');
+        files.push({ originalPath, hash, id: content?.id });
       } else if (record.type === 'media') {
         try {
           const name = restoreMedia(record.entry, mediaDir, created);
@@ -392,6 +418,7 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
         }
       } else {
         collections = record.collections;
+        if (Array.isArray(record.unreadable)) results.notInBackup = record.unreadable;
       }
     }
 
@@ -449,7 +476,8 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
   } finally {
     // Leave no orphans: discard unused pictures this restore wrote, and move
     // aside those only the replaced files used
-    const others = [collectionsFile];
+    // collections.json.bak and its elders are there to be copied back
+    const others = [collectionsFile, ...collectionStore.backupFiles(collectionsFile)];
     await mediaStore.primeReferences(root, [...created, ...dropped]);
     for (const name of mediaStore.findUnreferenced(created, root, others)) {
       try { fs.unlinkSync(path.join(mediaDir, name)); } catch (e) { console.warn('[restore]', e.message); }

@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { it, expect } from 'vitest';
+import { it, expect, vi } from 'vitest';
 import fs from 'fs';
 import net from 'net';
 import path from 'path';
@@ -21,7 +21,9 @@ it('removes what a killed process left behind, and nothing else', async () => {
   };
   const leftovers = [write('data/backups/.uploads/spooled'), write('data/index-cache.json.123.tmp')];
   const kept = [write('data/collections.json.bak'), write('data/backups/pre-restore-x/keep')];
-  fs.mkdirSync(path.join(tmp.root, 'models'));
+  // Half-written sidecars and pictures, removed after the server starts
+  const writes = [write('models/sub/a-munchie.json.tmp'), write('models/.munchie_media/abc.png.123.tmp')];
+  const keptModels = [write('models/sub/a-munchie.json'), write('models/sub/notes.tmp')];
 
   const env: NodeJS.ProcessEnv = { ...process.env, PORT: String(await freePort()), NODE_ENV: 'production' };
   delete env.MUNCHIE_BACKUP_DIR;
@@ -35,7 +37,8 @@ it('removes what a killed process left behind, and nothing else', async () => {
       server.on('exit', (code) => reject(new Error(`server exited ${code}`)));
     });
     for (const file of leftovers) expect(fs.existsSync(file), file).toBe(false);
-    for (const file of kept) expect(fs.existsSync(file), file).toBe(true);
+    await vi.waitFor(() => expect(writes.filter((file) => fs.existsSync(file))).toEqual([]), { timeout: 5000 });
+    for (const file of [...kept, ...keptModels]) expect(fs.existsSync(file), file).toBe(true);
   } finally {
     server.removeAllListeners('exit');
     const gone = new Promise((resolve) => server.once('exit', resolve));

@@ -42,6 +42,18 @@ function bytesToMB(bytes: number): string {
 }
 
 // Utility to compute MD5 hash from a file path or buffer
+/** tmp + rename: a killed scan must not leave half a sidecar, which no rescan would repair. */
+function writeSidecar(target: string, metadata: unknown): void {
+  const tmp = `${target}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(metadata, null, 2), "utf-8");
+    fs.renameSync(tmp, target);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* nothing partial to remove */ }
+    throw e;
+  }
+}
+
 export function computeMD5(input: string | Buffer | Uint8Array): string {
   const crypto = require('crypto');
   let buffer: Buffer | Uint8Array;
@@ -404,7 +416,7 @@ export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"
           const metadata = await parse3MF(fullPath, uniqueId, hash);
           options.beforeWrite?.(metadata);
 
-          fs.writeFileSync(outPath, JSON.stringify(metadata, null, 2), "utf-8");
+          writeSidecar(outPath, metadata);
           console.log(`✅ Created JSON for: ${outPath}`);
           localProcessed++;
         } else if (fileType === "stl" && entry.name.toLowerCase().endsWith(".stl")) {
@@ -426,7 +438,7 @@ export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"
           const metadata = await parseSTL(fullPath, uniqueId, hash);
           options.beforeWrite?.(metadata);
 
-          fs.writeFileSync(outPath, JSON.stringify(metadata, null, 2), "utf-8");
+          writeSidecar(outPath, metadata);
           console.log(`✅ Created JSON for STL: ${outPath}`);
           localProcessed++;
         }

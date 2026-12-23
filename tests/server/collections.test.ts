@@ -10,7 +10,10 @@ function resetCollections() {
   const p = envPath && envPath.trim()
     ? (path.isAbsolute(envPath) ? envPath : path.join(process.cwd(), envPath))
     : path.join(process.cwd(), 'data', 'collections.test.json');
-  if (fs.existsSync(p)) fs.unlinkSync(p);
+  // The kept versions too: a missing file with them beside it counts as lost
+  for (const file of [p, ...['', '.1', '.2', '.3', '.4'].map((age) => `${p}.bak${age}`), `${p}.pre-upgrade`]) {
+    if (fs.existsSync(file)) fs.unlinkSync(file);
+  }
 }
 
 describe('Collections API', () => {

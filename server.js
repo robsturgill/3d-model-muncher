@@ -837,6 +837,10 @@ async function removeUnusedMedia(names, keptBy) {
   const rewriting = rewritingLibrary;
   for (const name of mediaStore.mediaReferences(keptBy)) names.delete(name);
   if (names.size === 0 || rewriting()) return;
+  // Copies an undo set aside keep their pictures
+  for (const copy of migration.keptCopies(getBackupRoot())) {
+    for (const name of mediaOf(copy)) names.delete(name);
+  }
   const modelsDir = getAbsoluteModelsPath();
   // Reads the sidecars in slices first, so the check itself is quick
   await mediaStore.primeReferences(modelsDir, names);
@@ -3295,9 +3299,12 @@ async function runRestore(res, open, { strategy, collectionsStrategy }) {
       if (unresolved.length > 0) results.collections.unresolvedModelIds = unresolved;
     }
     const summary = `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors` +
-      (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '');
+      (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '') +
+      (results.notInBackup.length ? `, ${results.notInBackup.length} damaged file(s) were not in the backup` : '');
+    const failed = results.errors.length > 0;
     res.json({
-      success: true,
+      success: !failed,
+      ...(failed ? { error: `The restore is incomplete. ${summary}` } : {}),
       strategy,
       collections: { restored: 0, skipped: 0, strategy: collectionsStrategy },
       ...results,
@@ -3496,7 +3503,7 @@ app.post('/api/migration/rollback', async (req, res) => {
   }
   try {
     const result = await migration.rollback(migrationPaths());
-    res.json({ success: result.errors.length === 0, ...result });
+    res.json({ success: result.errors.length === 0 && result.untracked === 0, ...result });
   } catch (e) {
     sendMigrationError(res, e);
   }
@@ -3557,6 +3564,29 @@ function removeLeftovers(uploadDirs, indexCache) {
   }
 }
 
+/** Half-written sidecars and pictures from before this process started. */
+async function removeStaleWrites(modelsDir) {
+  const startedAt = Date.now() - process.uptime() * 1000;
+  const pending = [modelsDir];
+  while (pending.length > 0) {
+    const dir = pending.pop();
+    let entries = [];
+    try { entries = await fs.promises.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    const inMedia = path.basename(dir) === mediaStore.MEDIA_DIR_NAME;
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else if (entry.name.endsWith(inMedia ? '.tmp' : '-munchie.json.tmp')) {
+        try {
+          if ((await fs.promises.stat(full)).mtimeMs < startedAt) await fs.promises.unlink(full);
+        } catch (e) {
+          console.warn('[startup] Could not remove', full, e.message);
+        }
+      }
+    }
+  }
+}
+
 if (require.main === module) {
   const indexCache = process.env.MUNCHIE_INDEX_CACHE || path.join(process.cwd(), 'data', 'index-cache.json');
   // Build the in-memory model index before accepting requests. The cache file
@@ -3572,7 +3602,10 @@ if (require.main === module) {
 
   app.listen(PORT, (error) => {
     // Only once the port is ours: another instance may be using these files
-    if (!error) removeLeftovers([path.join(getBackupRoot(), '.uploads')], indexCache);
+    if (!error) {
+      removeLeftovers([path.join(getBackupRoot(), '.uploads')], indexCache);
+      removeStaleWrites(getAbsoluteModelsPath()).catch(e => console.warn('[startup]', e.message));
+    }
     console.log(`3D Model Muncher backend API running on port ${PORT}`);
     console.log(`Frontend served from build directory`);
   });

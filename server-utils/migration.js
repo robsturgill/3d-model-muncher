@@ -131,6 +131,16 @@ function imageSlots(model) {
 
 const isDataUrl = (value) => typeof value === 'string' && value.startsWith('data:');
 
+/**
+ * Picture file names in a sidecar that does not say it is converted: the app
+ * would not look for them in .munchie_media/.
+ */
+function lacksVersion(model, root) {
+  const mediaDir = mediaStore.getMediaDir(root);
+  return model.imageVersion !== 2 && imageSlots(model).some((value) =>
+    typeof value === 'string' && mediaStore.toMediaName(value) === value && fs.existsSync(path.join(mediaDir, value)));
+}
+
 /** Sort a sidecar's images into those that can be moved, cannot, or already are. */
 function inspectImages(model) {
   const movable = [];
@@ -266,7 +276,13 @@ async function dryRun({ modelsRoot, backupRoot }) {
   let snapshotBytes = 0;
   let sample = null;
 
-  for await (const file of walkSidecars(root, skipFor(backupRoot))) {
+  const unreadable = (dir, error) => {
+    report.brokenCount++;
+    const relative = path.relative(root, dir).replace(/\\/g, '/');
+    if (report.broken.length < MAX_LISTED) report.broken.push({ path: relative, error: `cannot be read (${error.code})` });
+  };
+
+  for await (const file of walkSidecars(root, { ...skipFor(backupRoot), onError: unreadable })) {
     await yieldNow();
     const relative = path.relative(root, file).replace(/\\/g, '/');
     report.total++;
@@ -286,7 +302,7 @@ async function dryRun({ modelsRoot, backupRoot }) {
       report.badImageCount += bad;
       if (report.badImages.length < MAX_LISTED) report.badImages.push({ path: relative, count: bad });
     }
-    if (movable.length > 0) {
+    if (movable.length > 0 || lacksVersion(model, root)) {
       report.toMigrate++;
       report.imagesToMove += movable.length;
       rewriteBytes += bytes.length - movable.reduce((sum, m) => sum + m.length, 0) + movable.length * 100;
@@ -377,7 +393,7 @@ function migrateSidecar(run, root, file, journal, current) {
   }
   const { movable, bad } = inspectImages(model);
   if (bad > 0) report(current, relative, `${bad} image(s) are damaged and were left inside the file`);
-  if (movable.length === 0) {
+  if (movable.length === 0 && !lacksVersion(model, root)) {
     current.skipped++;
     return false;
   }
@@ -402,6 +418,7 @@ function migrateSidecar(run, root, file, journal, current) {
 
   if (typeof model.id === 'string' && model.id) model.id = modelIndex.resolveId(file, model.id);
   imageExtractor.externalizeImages(model, root);
+  model.imageVersion = 2;
 
   const after = imageSlots(model);
   for (const { slot, image } of movable) {
@@ -423,9 +440,14 @@ function migrateSidecar(run, root, file, journal, current) {
 
   const content = Buffer.from(JSON.stringify(model, null, 2), 'utf8');
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, content);
-  appendJournal(run, { p: relative, after: sha256(content) });
-  fs.renameSync(tmp, file);
+  try {
+    fs.writeFileSync(tmp, content);
+    appendJournal(run, { p: relative, after: sha256(content) });
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* never written */ }
+    throw e;
+  }
   journal.set(relative, sha256(content));
   current.migrated++;
   modelIndex.refresh(file);
@@ -435,7 +457,21 @@ function migrateSidecar(run, root, file, journal, current) {
 async function migrate(run, root, backupRoot, collectionsFile, current) {
   const yieldNow = makeYielder();
   const files = [];
-  for await (const file of walkSidecars(root, skipFor(backupRoot))) files.push(file);
+  const unreadable = (dir, e) =>
+    report(current, path.relative(root, dir).replace(/\\/g, '/'), `cannot be read (${e.code})`);
+  for await (const file of walkSidecars(root, { ...skipFor(backupRoot), onError: unreadable })) files.push(file);
+  // One file or folder that may not be touched is reported, not the end of the run
+  const skipped = new Set();
+  const attempt = (file, work) => {
+    try {
+      return work();
+    } catch (e) {
+      if (!['EACCES', 'EPERM', 'EBUSY', 'EROFS', 'ENOENT'].includes(e.code)) throw e;
+      skipped.add(file);
+      report(current, path.relative(root, file).replace(/\\/g, '/'), `left unchanged: ${e.message}`);
+      return false;
+    }
+  };
 
   current.phase = 'snapshot';
   current.total = files.length;
@@ -449,7 +485,7 @@ async function migrate(run, root, backupRoot, collectionsFile, current) {
     await yieldNow();
     const snapshot = path.join(run.dir, 'files', path.relative(root, file));
     // Never replaced here: on a resumed run it holds the original
-    if (!fs.existsSync(snapshot) && fs.existsSync(file)) linkOrCopy(file, snapshot);
+    if (!fs.existsSync(snapshot) && fs.existsSync(file)) attempt(file, () => linkOrCopy(file, snapshot));
     current.done++;
   }
 
@@ -463,7 +499,7 @@ async function migrate(run, root, backupRoot, collectionsFile, current) {
   for (const file of files) {
     await yieldNow();
     // Deleted while the run was going
-    if (fs.existsSync(file) && migrateSidecar(run, root, file, journal, current)) {
+    if (!skipped.has(file) && fs.existsSync(file) && attempt(file, () => migrateSidecar(run, root, file, journal, current))) {
       written++;
       if (hooks.afterWrite) hooks.afterWrite(written);
     }
@@ -547,6 +583,48 @@ function isAnotherModel(model, before) {
   }
 }
 
+/** How many converted files a damaged journal no longer lists. */
+function lostFromJournal(run, journal) {
+  return Math.max(0, (run.manifest.migrated || 0) - journal.size);
+}
+
+/** Runs whose manifest is damaged: their copies exist but cannot be offered. */
+function unreadableRuns(backupRoot) {
+  let names = [];
+  try { names = fs.readdirSync(backupRoot); } catch { return []; }
+  return names.filter((name) => {
+    if (!name.startsWith(RUN_PREFIX)) return false;
+    try {
+      JSON.parse(fs.readFileSync(manifestPath(path.join(backupRoot, name)), 'utf8'));
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
+/** Sidecars that an undo set aside before replacing them. */
+function keptCopies(backupRoot) {
+  const found = [];
+  let pending = [];
+  try {
+    pending = fs.readdirSync(backupRoot)
+      .filter((name) => name.startsWith(RUN_PREFIX))
+      .map((name) => path.join(backupRoot, name, 'replaced-by-rollback'));
+  } catch { /* no runs yet */ }
+  while (pending.length > 0) {
+    const dir = pending.pop();
+    let entries = [];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) pending.push(full);
+      else found.push(full);
+    }
+  }
+  return found;
+}
+
 /**
  * Whether undoing this run can still change anything. A run that was undone
  * except for files that were not there comes back once one of them does, so
@@ -580,7 +658,8 @@ async function rollback({ modelsRoot, backupRoot }) {
     run.manifest.state = 'rolling-back';
     saveManifest(run);
 
-    const result = { snapshot: run.name, restored: 0, unchanged: 0, missing: [], replaced: [], changedSince: [], errors: [] };
+    const result = { snapshot: run.name, restored: 0, unchanged: 0, missing: [], replaced: [], changedSince: [], unusable: [], errors: [] };
+    result.untracked = lostFromJournal(run, journal);
     const keepDir = path.join(run.dir, 'replaced-by-rollback', new Date().toISOString().replace(/[:.]/g, '-'));
     const yieldNow = makeYielder();
     if (modelIndex.getModelsRoot() !== root) modelIndex.buildIndex(root);
@@ -594,12 +673,15 @@ async function rollback({ modelsRoot, backupRoot }) {
         if (!isInside(root, target)) throw new Error('outside the models folder');
         if (!fs.existsSync(target)) { result.missing.push(relative); continue; }
         const now = readSidecar(target);
-        const before = fs.readFileSync(snapshot);
+        // Checked before it is written over anything: trying again cannot mend it
+        const saved = readSidecar(snapshot);
+        const before = saved.bytes;
         // Already in the old format (never rewritten, or restored from a backup)
-        if (now.bytes && (now.bytes.equals(before) || (now.model && now.model.imageVersion !== 2))) {
+        if (now.bytes && ((before && now.bytes.equals(before)) || (now.model && now.model.imageVersion !== 2))) {
           result.unchanged++;
           continue;
         }
+        if (saved.error) { result.unusable.push(relative); continue; }
         if (now.bytes && sha256(now.bytes) !== written) {
           if (isAnotherModel(now.model, before)) { result.replaced.push(relative); continue; }
           copyFileAtomic(target, path.join(keepDir, relative));
@@ -641,8 +723,10 @@ function status({ modelsRoot, backupRoot }) {
   const running = !!job && job.state === 'running';
   const runs = listRuns(backupRoot, modelsRoot).map((run) => {
     const { state, createdAt, completedAt, error } = run.manifest;
-    const converted = readJournal(run).size;
+    const journal = readJournal(run);
+    const converted = journal.size;
     return {
+      journalDamaged: lostFromJournal(run, journal) > 0,
       name: run.name,
       state,
       createdAt,
@@ -653,7 +737,7 @@ function status({ modelsRoot, backupRoot }) {
       interrupted: !(running && job.snapshot === run.name) && (UNFINISHED.includes(state) || state === 'rolling-back'),
     };
   });
-  return { job, busy: busyWith, snapshots: runs };
+  return { job, busy: busyWith, snapshots: runs, unreadableRuns: unreadableRuns(backupRoot) };
 }
 
 module.exports = {
@@ -663,6 +747,7 @@ module.exports = {
   status,
   acquire,
   busy,
+  keptCopies,
   linkOrCopy,
   MigrationError,
   hooks,

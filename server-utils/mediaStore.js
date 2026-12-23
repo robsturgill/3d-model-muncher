@@ -13,7 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { makeYielder, walkSidecars } = require('./fsUtils');
+const { makeYielder, walkSidecars, isClosedLostAndFound } = require('./fsUtils');
 
 const MEDIA_DIR_NAME = '.munchie_media';
 const MEDIA_URL_PREFIX = '/api/media/';
@@ -150,6 +150,10 @@ async function primeReferences(modelsRoot, candidates) {
   }
 }
 
+const isFolder = (file) => {
+  try { return fs.statSync(file).isDirectory(); } catch { return false; }
+};
+
 /**
  * Those of `candidates` that exist and that nothing on disk refers to.
  *
@@ -175,10 +179,19 @@ function findUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
       for (const name of referencesIn(file, nextCache)) unused.delete(name);
     };
     const walk = (dir) => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      let entries;
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch (e) {
+        if (isClosedLostAndFound(dir, e)) return;
+        throw e;
+      }
+      for (const entry of entries) {
         const full = path.join(dir, entry.name);
+        // What a linked folder holds is not followed, so it could use anything
+        if (entry.isSymbolicLink() && isFolder(full)) throw new Error(`${entry.name} is a linked folder`);
         if (entry.isDirectory()) {
-          if (entry.name !== MEDIA_DIR_NAME && entry.name !== 'lost+found') walk(full);
+          if (entry.name !== MEDIA_DIR_NAME) walk(full);
         } else if (entry.name.endsWith('-munchie.json')) {
           keep(full);
         }
