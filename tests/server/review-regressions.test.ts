@@ -136,6 +136,16 @@ describe('/api/model-thumbnail', () => {
   });
 });
 
+it('searches a library in which a name and a category are numbers', async () => {
+  seed('a.stl', { name: 5, category: 7 });
+  seed('b.stl');
+  await rebuild();
+  const res = await request(app).get('/api/models?pageSize=10&search=b&sortBy=modelName_asc');
+  expect(res.status).toBe(200);
+  expect(res.body.models.map((m: any) => m.id)).toEqual(['b-stl']);
+  expect((await request(app).get('/api/models?pageSize=10&category=7')).body.total).toBe(1);
+});
+
 describe('undoing a conversion', () => {
   it('leaves a different model that now has the same name alone', async () => {
     seed('a.stl', { notes: 'old model', parsedImages: [png('old')] });
@@ -179,4 +189,19 @@ describe('while a restore or an undo is rewriting the library', () => {
       release();
     }
   });
+});
+
+it('notices a .stl renamed to .STL while the server was down', async () => {
+  const cache = path.join(scratch, 'index-cache.json');
+  seed('c.stl');
+  try {
+    modelIndex.configureCache(cache);
+    modelIndex.buildIndex(tmp.root);
+    await modelIndex.saveCache();
+    fs.renameSync(path.join(tmp.root, 'c.stl'), path.join(tmp.root, 'c.STL'));
+    modelIndex.loadIndex(tmp.root);
+    expect(modelIndex.getAll().map((m: any) => m.modelUrl)).toEqual([expect.stringMatching(/c\.STL$/)]);
+  } finally {
+    modelIndex.configureCache(null);
+  }
 });

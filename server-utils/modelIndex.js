@@ -48,7 +48,7 @@ let brokenByPath = new Map();
 /**
  * What each sidecar looked like on disk when it was last read. Damaged ones are
  * left out, so they are always read again.
- * @type {Map<string, { mtimeMs: number, size: number, listed: boolean }>}
+ * @type {Map<string, { mtimeMs: number, size: number, listed: string|false }>}
  */
 let known = new Map();
 
@@ -71,14 +71,15 @@ let saving = null;
 function toLightweight(model, munchieJsonPath) {
   const entry = {
     id: model.id,
-    name: model.name,
+    // Hand-edited or API-written sidecars may hold a number here; search and sort need text
+    name: model.name == null ? model.name : String(model.name),
     filePath: model.filePath,
     modelUrl: model.modelUrl,
     tags: Array.isArray(model.tags) ? model.tags : [],
     isPrinted: !!model.isPrinted,
     printTime: model.printTime || '',
     filamentUsed: model.filamentUsed || '',
-    category: model.category || '',
+    category: String(model.category || ''),
     description: model.description || '',
     fileSize: model.fileSize || '',
     license: model.license || '',
@@ -278,18 +279,24 @@ function load(key, stat) {
   // The signature was taken before reading: a write in between is noticed later
   const entry = readEntry(key);
   if (brokenByPath.has(key)) known.delete(key);
-  else known.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, listed: !!entry });
+  else known.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, listed: listedAs(entry) });
   return entry;
 }
 
-/** Whether the directory listing `names` holds the model file of this sidecar. */
-function hasModelFile(names, sidecarName) {
+/**
+ * The model file of this sidecar in the directory listing `names`, or false. The
+ * name matters: renaming .stl to .STL must not leave the old path cached.
+ */
+function modelFileName(names, sidecarName) {
   if (sidecarName.endsWith('-stl-munchie.json')) {
     const base = sidecarName.slice(0, -'-stl-munchie.json'.length);
-    return names.has(`${base}.stl`) || names.has(`${base}.STL`);
+    return [`${base}.stl`, `${base}.STL`].find((name) => names.has(name)) || false;
   }
-  return names.has(sidecarName.replace('-munchie.json', '.3mf'));
+  const name = sidecarName.replace('-munchie.json', '.3mf');
+  return names.has(name) && name;
 }
+
+const listedAs = (entry) => (entry ? path.basename(entry.filePath) : false);
 
 function isUnchanged(state, stat, modelPresent) {
   return !!state && !!stat && state.mtimeMs === stat.mtimeMs && state.size === stat.size && state.listed === modelPresent;
@@ -316,7 +323,7 @@ function* walk(directory, visit) {
       if (!dirent.name.startsWith('.')) yield* walk(fullPath, visit);
     } else if (isSidecarName(dirent.name)) {
       names = names || new Set(dirents.map((d) => d.name));
-      visit(fullPath, hasModelFile(names, dirent.name));
+      visit(fullPath, modelFileName(names, dirent.name));
       yield;
     }
   }
@@ -392,7 +399,7 @@ function parseRecord([relative, mtimeMs, size, entry]) {
   if (!valid) throw new Error('unexpected record');
   const key = path.join(modelsRoot, relative);
   return [key, {
-    state: { mtimeMs, size, listed: entry !== null },
+    state: { mtimeMs, size, listed: listedAs(entry) },
     entry: entry && { id: entry._storedId, ...entry, thumbnailUrl: '', _munchieJsonPath: key },
   }];
 }
