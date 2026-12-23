@@ -1413,7 +1413,7 @@ function AppContent() {
 
       {/* Release Notes Dialog - shown after initialization while models load */}
       <AlertDialog open={isReleaseNotesOpen} onOpenChange={(open) => { if (!open) closeReleaseNotes(dontShowReleaseNotes); }}>
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90vh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>What's new in this version</AlertDialogTitle>
             <AlertDialogDescription>

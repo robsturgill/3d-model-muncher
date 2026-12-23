@@ -122,6 +122,12 @@ async function start() {
 }
 
 describe('App with a server-paged library', () => {
+  // jsdom has no layout, so this can only check that the height cap and scrolling are set
+  it('keeps the release notes scrollable so Close stays reachable', async () => {
+    render(<App />);
+    expect(await screen.findByRole('alertdialog')).toHaveClass('max-h-[90vh]', 'overflow-y-auto');
+  });
+
   it('asks for one page only and shows the server total', async () => {
     await start();
     expect(rows()).toHaveLength(60);
