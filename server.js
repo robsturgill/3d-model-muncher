@@ -286,6 +286,46 @@ function ensureModelIndex() {
   if (modelIndex.size() === 0 || modelIndex.getModelsRoot() !== root) modelIndex.buildIndex(root);
 }
 
+// Atomically replace a sidecar that already exists.
+function writeSidecar(jsonPath, data) {
+  const safeTarget = protectModelFileWrite(jsonPath);
+  const tmp = safeTarget + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
+  fs.renameSync(tmp, safeTarget);
+  try { postProcessMunchieFile(safeTarget); } catch {}
+  return safeTarget;
+}
+
+// Set `hidden` on newly added collection members. Returns the ids that match no
+// model on disk, so the caller can report them.
+function hideCollectionMembers(modelIds) {
+  if (modelIds.length === 0) return [];
+  ensureModelIndex();
+  // A miss may be a model added outside the app since the index was built.
+  if (modelIds.some(id => !modelIndex.getMunchieJsonPath(id))) modelIndex.rebuild();
+  // Resolve every path before writing: a write can change what the index holds.
+  const targets = modelIds.map(id => [id, modelIndex.getMunchieJsonPath(id)]);
+  const unresolved = [];
+  for (const [mid, jsonPath] of targets) {
+    if (!jsonPath) { unresolved.push(mid); continue; }
+    try {
+      const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+      if (!data || typeof data !== 'object') continue;
+      // Persist a suffixed id now that collections.json refers to it.
+      const id = modelIndex.resolveId(jsonPath, data.id);
+      if (data.hidden === true && data.id === id) continue;
+      data.id = id;
+      data.hidden = true;
+      data.lastModified = new Date().toISOString();
+      modelIndex.refresh(writeSidecar(jsonPath, data));
+    } catch (e) {
+      console.warn('Failed to mark collection member hidden:', mid, e && e.message ? e.message : e);
+    }
+  }
+  if (unresolved.length > 0) console.warn('[collections] No model found for ids:', unresolved);
+  return unresolved;
+}
+
 // Reconcile model hidden flags: any model that is not a member of any collection
 // should not remain hidden. We scan all collections to compute the complete set
 // of member IDs, then iterate munchie files and clear `hidden` when an ID is
@@ -386,6 +426,7 @@ app.post('/api/collections', (req, res) => {
 
     const cols = loadCollections();
     let result;
+    let unresolvedModelIds = [];
     if (id) {
       const idx = cols.findIndex(c => c.id === id);
       if (idx === -1) {
@@ -405,29 +446,7 @@ app.post('/api/collections', (req, res) => {
       // Hide any newly added models (those present in updated.modelIds but not in prev.modelIds)
       try {
         const before = new Set(Array.isArray(prev.modelIds) ? prev.modelIds : []);
-        const added = (Array.isArray(updated.modelIds) ? updated.modelIds : []).filter(mid => !before.has(mid));
-        if (added.length > 0) {
-          for (const mid of added) {
-            const jsonPath = modelIndex.getMunchieJsonPath(mid);
-            if (!jsonPath) continue;
-            try {
-              const raw = fs.readFileSync(jsonPath, 'utf8');
-              const data = raw ? JSON.parse(raw) : {};
-              if (!data || typeof data !== 'object') continue;
-              if (data.hidden === true) continue;
-              data.hidden = true;
-              try { data.lastModified = new Date().toISOString(); } catch {}
-              const safeTarget = protectModelFileWrite(jsonPath);
-              const tmp = safeTarget + '.tmp';
-              fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-              fs.renameSync(tmp, safeTarget);
-              try { postProcessMunchieFile(safeTarget); } catch {}
-              modelIndex.updateFromDisk(mid, safeTarget);
-            } catch (e) {
-              console.warn('Failed to mark model hidden when updating collection:', mid, e && e.message ? e.message : e);
-            }
-          }
-        }
+        unresolvedModelIds = hideCollectionMembers(updated.modelIds.filter(mid => !before.has(mid)));
       } catch (e) {
         console.warn('Error while marking models hidden during collection update:', e && e.message ? e.message : e);
       }
@@ -443,26 +462,7 @@ app.post('/api/collections', (req, res) => {
       if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collection' });
       // Newly created collection: mark included models as hidden in their munchie files
       try {
-        for (const mid of normalizedIds) {
-          const jsonPath = modelIndex.getMunchieJsonPath(mid);
-          if (!jsonPath) continue;
-          try {
-            const raw = fs.readFileSync(jsonPath, 'utf8');
-            const data = raw ? JSON.parse(raw) : {};
-            if (!data || typeof data !== 'object') continue;
-            if (data.hidden === true) continue;
-            data.hidden = true;
-            try { data.lastModified = new Date().toISOString(); } catch {}
-            const safeTarget = protectModelFileWrite(jsonPath);
-            const tmp = safeTarget + '.tmp';
-            fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-            fs.renameSync(tmp, safeTarget);
-            try { postProcessMunchieFile(safeTarget); } catch {}
-            modelIndex.updateFromDisk(mid, safeTarget);
-          } catch (e) {
-            console.warn('Failed to mark model hidden for collection creation:', mid, e && e.message ? e.message : e);
-          }
-        }
+        unresolvedModelIds = hideCollectionMembers(normalizedIds);
       } catch (e) {
         console.warn('Error while marking models hidden during collection creation:', e && e.message ? e.message : e);
       }
@@ -471,7 +471,11 @@ app.post('/api/collections', (req, res) => {
       try { modelIndex.rebuild(); } catch (e) { console.warn('[collections] Index rebuild failed:', e.message); }
       result = newCol;
     }
-    res.json({ success: true, collection: toCollectionView(result) });
+    res.json({
+      success: true,
+      collection: toCollectionView(result),
+      ...(unresolvedModelIds.length > 0 ? { unresolvedModelIds } : {}),
+    });
   } catch (e) {
     if (e instanceof CollectionValidationError) {
       return res.status(400).json({ success: false, error: e.message });

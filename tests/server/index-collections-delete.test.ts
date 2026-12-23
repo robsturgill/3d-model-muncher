@@ -160,3 +160,33 @@ describe('uploading the same file name into two folders', () => {
   });
 });
 
+describe('collections with members the index has not seen', () => {
+  beforeEach(async () => {
+    seed('a.stl', { id: 'a' });
+    await reindex();
+    // added outside the app, after the index was built
+    seed('late.stl', { id: 'late' });
+  });
+
+  it('hides them when a collection is created', async () => {
+    const res = await request(app).post('/api/collections').send({ name: 'Set', modelIds: ['late'] });
+    expect(res.body.unresolvedModelIds).toBeUndefined();
+    expect(readSidecar('late.stl').hidden).toBe(true);
+  });
+
+  it('hides them when they are added to a collection', async () => {
+    const created = await request(app).post('/api/collections').send({ name: 'Set', modelIds: [] });
+    seed('later.stl', { id: 'later' });
+    await request(app).post('/api/collections')
+      .send({ id: created.body.collection.id, name: 'Set', modelIds: ['later'] });
+    expect(readSidecar('later.stl').hidden).toBe(true);
+  });
+
+  it('reports ids that match no model instead of dropping them quietly', async () => {
+    const res = await request(app).post('/api/collections').send({ name: 'Set', modelIds: ['a', 'ghost'] });
+    expect(res.body.success).toBe(true);
+    expect(res.body.collection.modelIds).toEqual(['a', 'ghost']);
+    expect(res.body.unresolvedModelIds).toEqual(['ghost']);
+    expect(readSidecar('a.stl').hidden).toBe(true);
+  });
+});
