@@ -165,7 +165,7 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 ### API Endpoints of Note
 
 - `GET /api/models` — returns lightweight index entries (no image blobs). Optional server-side filtering/sorting (`server-utils/modelQuery.js`): `search`, `category`, `printStatus`, `license`, `fileType`, `tag` (repeatable) or `tags` (comma-separated), `showHidden`, `showMissingImages`, `collectionId`, `sort`, `ids`, `filePath`. With `page` / `pageSize` > 0 the response is `{ models, total, page, pageSize, totalPages, previous }` (`previous` is the model just before the page in sort order); with `pageSize=0` or no `pageSize` it is a flat array.
-  - **Hidden models are included by default**; `showHidden=false` leaves them out. Do not make exclusion the default: collection members are hidden, and collection views and covers need them.
+  - **Hidden models are included by default**; `showHidden=false` leaves out manually hidden models (`hidden`) and collection members (`inCollection`). Do not make exclusion the default: collection views and covers need the members.
   - `ids` and `filePath` are repeatable (`?ids=a&ids=b`) and return only those models, hidden or not. Very large sets can exceed the URL length limit.
 - `GET /api/collections/cover-models` — the models whose thumbnails collection covers show (chosen cover plus the first four members with a picture).
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
