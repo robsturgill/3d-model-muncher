@@ -108,6 +108,7 @@ export function ModelDetailsDrawer({
     }
 
     // Lightweight entry — fetch full data
+    let stale = false;
     setIsLoadingFullModel(true);
     (async () => {
       try {
@@ -118,19 +119,22 @@ export function ModelDetailsDrawer({
           // may not always include them
           if (!data.filePath && modelProp.filePath) data.filePath = modelProp.filePath;
           if (!data.modelUrl && modelProp.modelUrl) data.modelUrl = modelProp.modelUrl;
-          setFullModel(data);
+          if (!stale) setFullModel(data);
         }
       } catch (e) {
         console.error('Failed to load full model data:', e);
       } finally {
-        setIsLoadingFullModel(false);
+        if (!stale) setIsLoadingFullModel(false);
       }
     })();
-  }, [isOpen, modelProp?.id]);
+    return () => { stale = true; };
+    // Re-run for a new object, not just a new id: after an update (G-code upload,
+    // re-analyze) the earlier full copy is out of date
+  }, [isOpen, modelProp]);
 
   // The effective model used throughout the drawer — prefers the full model
   // (with images) when available, otherwise falls back to the lightweight prop.
-  const model = fullModel || modelProp;
+  const model = fullModel && fullModel.id === modelProp?.id ? fullModel : modelProp;
 
   useEffect(() => {
     if (!isOpen) return;
@@ -172,6 +176,17 @@ export function ModelDetailsDrawer({
       setSelectedImageIndexes([]);
     }
   }, [isOpen, defaultModelView]);
+
+  // A related file's model as the app shows it. The sidecar on disk names its
+  // pictures by file name and may not know its own paths.
+  const loadRelatedModel = async (sidecar: string): Promise<Model | null> => {
+    const resp = await fetch(`/api/load-model?filePath=${encodeURIComponent(sidecar)}`, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.id) return data;
+    const full = await fetch(`/api/load-model?id=${encodeURIComponent(data.id)}`, { cache: 'no-store' });
+    return full.ok ? full.json() : data;
+  };
 
   // Helper to derive the munchie json path for a related file path
   const deriveMunchieCandidate = (raw: string) => {
@@ -3023,15 +3038,13 @@ export function ModelDetailsDrawer({
                                   }
                                   if (candidate.startsWith('/models/')) candidate = candidate.replace(/^\/models\//, '');
 
-                                  const url = `/models/${candidate}`;
-                                  const resp = await fetch(url, { cache: 'no-store' });
-                                  if (!resp.ok) {
+                                  const parsed = await loadRelatedModel(candidate);
+                                  if (!parsed) {
                                     try { toast?.error && toast.error('Related munchie JSON not found'); } catch (e) {}
                                     return;
                                   }
-                                  const parsed = await resp.json();
                                   try {
-                                    if (typeof onModelUpdate === 'function') onModelUpdate(parsed as Model);
+                                    if (typeof onModelUpdate === 'function') onModelUpdate(parsed);
                                   } catch (e) {
                                     console.warn('onModelUpdate failed when loading related model', e);
                                   }
@@ -3222,14 +3235,12 @@ export function ModelDetailsDrawer({
                                   try { toast?.error && toast.error('This file type cannot be viewed'); } catch (e) {}
                                   return;
                                 }
-                                const url = `/models/${candidate}`;
-                                const resp = await fetch(url, { cache: 'no-store' });
-                                if (!resp.ok) {
+                                const parsed = await loadRelatedModel(candidate);
+                                if (!parsed) {
                                   try { toast?.error && toast.error('Related munchie JSON not found'); } catch (e) {}
                                   return;
                                 }
-                                const parsed = await resp.json();
-                                try { onModelUpdate(parsed as Model); } catch (e) { console.warn('onModelUpdate failed', e); }
+                                try { onModelUpdate(parsed); } catch (e) { console.warn('onModelUpdate failed', e); }
                                 // scroll the drawer content back to top so the newly-loaded model is visible
                                 try { detailsViewportRef.current?.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
                               } catch (err) {

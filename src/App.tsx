@@ -900,8 +900,9 @@ function AppContent() {
     setCurrentView('collection-view');
     setIsDrawerOpen(false);
     setCollectionReturnView(returnView);
-    // Show models hidden by hand here too
-    resetFilters({ showHidden: true });
+    // Every member is shown: configured default filters do not apply here, and
+    // models hidden by hand are included
+    resetFilters({ showHidden: true, category: 'all', printStatus: 'all', license: 'all' });
   };
   const refreshCollections = async () => {
     try {

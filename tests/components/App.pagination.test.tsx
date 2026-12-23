@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import App from '../../src/App';
+import { ConfigManager } from '../../src/utils/configManager';
 // The server's own filtering, so the fake API answers as the real one does
 // @ts-expect-error plain CommonJS module without types
 import { filterModels, sortModels } from '../../server-utils/modelQuery';
@@ -212,6 +213,21 @@ describe('App with a server-paged library', () => {
     await waitFor(() => expect(rows().length + screen.queryAllByText(/^Model (007|199)$/).length).toBeGreaterThan(1));
     expect(await screen.findByText('2 items')).toBeInTheDocument();
     expect(requests.some(u => u.pathname === '/api/models' && u.searchParams.get('collectionId') === 'c1' && u.searchParams.get('pageSize') === '0')).toBe(true);
+  });
+
+  it('shows every member even when default filters are configured', async () => {
+    collections = [{ id: 'c1', name: 'Favourites', modelIds: ['m007', 'm010'], tags: [] }];
+    const config = ConfigManager.getDefaultConfig();
+    config.filters = { ...config.filters, defaultPrintStatus: 'printed' };
+    localStorage.setItem('3d-model-muncher-config', JSON.stringify(config));
+    localStorage.setItem('3d-model-muncher-ui-prefs', JSON.stringify({ defaultView: 'list' }));
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Close' }));
+    await screen.findByTestId('row-m000'); // printed, so in the filtered library
+    fireEvent.click(screen.getByText('Collections', { selector: 'div' }));
+    fireEvent.click(await screen.findByRole('button', { name: /Favourites/ }));
+    expect(await screen.findByText('2 items')).toBeInTheDocument();
   });
 
   it('loads the whole library only for Settings', async () => {
