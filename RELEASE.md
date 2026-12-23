@@ -70,6 +70,9 @@ npm run changelog
 
 ## Automated Releases
 
+### CI checks
+`.github/workflows/ci.yml` runs on pull requests and on pushes to branches other than `main`, using Node 22: `npm ci`, `npm run build:backend`, `npm run build` and `npx vitest run`. It also runs `npm audit --audit-level=high` as a report only: audit findings do not fail the check.
+
 ### GitHub Actions
 The project uses semantic-release via GitHub Actions:
 
