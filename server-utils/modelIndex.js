@@ -3,8 +3,14 @@
  *
  * Builds a lightweight Map of model metadata on startup so that
  * /api/models no longer needs to recursively read every munchie.json
- * on every request.  The index is kept in sync via explicit
- * update/add/remove calls from the mutation endpoints.
+ * on every request.  It is kept up to date one sidecar at a time: whoever
+ * writes or deletes a sidecar or model file calls `refresh`, and `sync`
+ * picks up changes made outside the app. Both read what is on disk at that
+ * moment, so they can safely overlap.
+ *
+ * Optionally persisted to a cache file (`configureCache`), so that a restart
+ * only reads the sidecars whose size or modification time changed. The cache
+ * is disposable: missing, damaged or from another version means a full build.
  *
  * Entries are keyed by the sidecar (munchie.json) path, so two files with the
  * same name, or two sidecars carrying the same `id`, are both listed.
@@ -13,7 +19,7 @@
  *   - a sidecar whose `id` nobody else uses keeps it unchanged;
  *   - when several share one, the oldest (`created`, then shortest path) keeps
  *     it and the others are listed as `<id>~<8 hex chars of their path>`.
- * Building the index never writes to disk. The suffixed id is stored in the
+ * Building the index never writes to sidecars. The suffixed id is stored in the
  * sidecar the next time the app writes that file (see `resolveId`), so it
  * stays put once anything such as a collection refers to it.
  */
@@ -22,6 +28,10 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { toMediaName } = require('./mediaStore');
+const { isSidecarName, makeYielder } = require('./fsUtils');
+
+/** How long changes are collected before the cache file is rewritten. */
+const SAVE_DELAY_MS = 2000;
 
 /** @type {Map<string, object>} sidecar path -> lightweight entry */
 let entries = new Map();
@@ -35,8 +45,23 @@ let pathById = new Map();
 /** @type {Map<string, string>} path of a sidecar that cannot be listed -> why */
 let brokenByPath = new Map();
 
+/**
+ * What each sidecar looked like on disk when it was last read. Damaged ones are
+ * left out, so they are always read again.
+ * @type {Map<string, { mtimeMs: number, size: number, listed: boolean }>}
+ */
+let known = new Map();
+
+/** Listed sidecar paths in the order a directory walk finds them; null when stale. */
+let order = null;
+
 /** Absolute path to the models root directory */
 let modelsRoot = '';
+
+let cacheFile = null;
+let cacheChanged = false;
+let saveTimer = null;
+let saving = null;
 
 /**
  * Extract a lightweight entry from a full munchie.json object.
@@ -180,22 +205,29 @@ function assignIds(storedId) {
   });
 }
 
-/** Forget a sidecar without reassigning the ids of the others that share its id. */
-function detach(key) {
-  const entry = entries.get(key);
-  if (!entry) return null;
-  const siblings = pathsByStoredId.get(entry._storedId);
-  for (const p of siblings) pathById.delete(entries.get(p).id);
-  siblings.delete(key);
-  if (siblings.size === 0) pathsByStoredId.delete(entry._storedId);
-  entries.delete(key);
-  return entry._storedId;
-}
-
 function attach(key, entry) {
+  if (!entries.has(key)) order = null;
   entries.set(key, entry);
   if (!pathsByStoredId.has(entry._storedId)) pathsByStoredId.set(entry._storedId, new Set());
   pathsByStoredId.get(entry._storedId).add(key);
+}
+
+/** Put `entry` in place of whatever is listed for this sidecar (null removes it). */
+function replace(key, entry) {
+  const previous = entries.get(key);
+  if (previous) {
+    const siblings = pathsByStoredId.get(previous._storedId);
+    for (const p of siblings) pathById.delete(entries.get(p).id);
+    siblings.delete(key);
+    if (siblings.size === 0) pathsByStoredId.delete(previous._storedId);
+    if (!entry) {
+      entries.delete(key);
+      order = null;
+    }
+  }
+  if (entry) attach(key, entry);
+  if (previous) assignIds(previous._storedId);
+  if (entry && (!previous || previous._storedId !== entry._storedId)) assignIds(entry._storedId);
 }
 
 /** Read one sidecar into a lightweight entry, or null if it should not be listed. */
@@ -231,10 +263,43 @@ function readEntry(munchieJsonPath) {
   }
 }
 
+function statOf(file) {
+  try {
+    const stat = fs.statSync(file);
+    return stat.isFile() ? stat : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Read a sidecar and remember what it looked like. Returns its entry or null. */
+function load(key, stat) {
+  brokenByPath.delete(key);
+  // The signature was taken before reading: a write in between is noticed later
+  const entry = readEntry(key);
+  if (brokenByPath.has(key)) known.delete(key);
+  else known.set(key, { mtimeMs: stat.mtimeMs, size: stat.size, listed: !!entry });
+  return entry;
+}
+
+/** Whether the directory listing `names` holds the model file of this sidecar. */
+function hasModelFile(names, sidecarName) {
+  if (sidecarName.endsWith('-stl-munchie.json')) {
+    const base = sidecarName.slice(0, -'-stl-munchie.json'.length);
+    return names.has(`${base}.stl`) || names.has(`${base}.STL`);
+  }
+  return names.has(sidecarName.replace('-munchie.json', '.3mf'));
+}
+
+function isUnchanged(state, stat, modelPresent) {
+  return !!state && !!stat && state.mtimeMs === stat.mtimeMs && state.size === stat.size && state.listed === modelPresent;
+}
+
 /**
- * Recursively scan `directory` for munchie.json files and add each to the index.
+ * Call `visit` for every sidecar below `directory`, yielding after each one so
+ * the caller can hand the event loop back. Hidden directories are skipped.
  */
-function scanDirectory(directory) {
+function* walk(directory, visit) {
   let dirents;
   try {
     dirents = fs.readdirSync(directory, { withFileTypes: true });
@@ -243,17 +308,133 @@ function scanDirectory(directory) {
     return;
   }
 
-  for (const entry of dirents) {
-    const fullPath = path.join(directory, entry.name);
-
-    if (entry.isDirectory()) {
+  let names;
+  for (const dirent of dirents) {
+    const fullPath = path.join(directory, dirent.name);
+    if (dirent.isDirectory()) {
       // Skip hidden directories (like .munchie_media)
-      if (entry.name.startsWith('.')) continue;
-      scanDirectory(fullPath);
-    } else if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-      const lightweight = readEntry(fullPath);
-      if (lightweight) attach(fullPath, lightweight);
+      if (!dirent.name.startsWith('.')) yield* walk(fullPath, visit);
+    } else if (isSidecarName(dirent.name)) {
+      names = names || new Set(dirents.map((d) => d.name));
+      visit(fullPath, hasModelFile(names, dirent.name));
+      yield;
     }
+  }
+}
+
+/** Whether a walk of the models root would come across this path. */
+function isSidecarPath(key) {
+  const relative = path.relative(modelsRoot, key);
+  if (path.isAbsolute(relative)) return false; // another drive
+  const parts = relative.split(path.sep);
+  const name = parts.pop();
+  return isSidecarName(name) && !parts.some((part) => part.startsWith('.'));
+}
+
+function reset(absoluteModelsPath) {
+  modelsRoot = path.resolve(absoluteModelsPath);
+  entries = new Map();
+  pathsByStoredId = new Map();
+  pathById = new Map();
+  brokenByPath = new Map();
+  known = new Map();
+  order = null;
+}
+
+/** Fill the empty index, taking unchanged sidecars from `cached`. */
+function fill(cached) {
+  const stats = { reused: 0, read: 0, removed: 0 };
+  const steps = walk(modelsRoot, (file, modelPresent) => {
+    const stat = statOf(file);
+    if (!stat) return;
+    const record = cached.get(file);
+    cached.delete(file);
+    if (record && isUnchanged(record.state, stat, modelPresent)) {
+      known.set(file, record.state);
+      if (record.entry) attach(file, record.entry);
+      stats.reused++;
+    } else {
+      const entry = load(file, stat);
+      if (entry) attach(file, entry);
+      stats.read++;
+    }
+  });
+  while (!steps.next().done) { /* run to the end */ }
+  stats.removed = cached.size;
+  for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
+  return stats;
+}
+
+// ---------------------------------------------------------------------------
+// Cache file
+// ---------------------------------------------------------------------------
+
+/** Changes whenever the way entries are built does, which discards older caches. */
+const CACHE_VERSION = `1-${crypto.createHash('md5')
+  .update(`${toLightweight}${deriveModelPaths}`)
+  .digest('hex').slice(0, 8)}`;
+
+function scheduleSave() {
+  if (!cacheFile) return;
+  cacheChanged = true;
+  if (saveTimer) return;
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    saveCache();
+  }, SAVE_DELAY_MS);
+  if (saveTimer.unref) saveTimer.unref();
+}
+
+function parseRecord([relative, mtimeMs, size, entry]) {
+  const valid = typeof relative === 'string' && typeof mtimeMs === 'number' && typeof size === 'number' &&
+    (entry === null || (!!entry && !!entry._storedId && Array.isArray(entry.tags) &&
+      typeof entry._resolvedThumbnailUrl === 'string'));
+  if (!valid) throw new Error('unexpected record');
+  const key = path.join(modelsRoot, relative);
+  return [key, {
+    state: { mtimeMs, size, listed: entry !== null },
+    entry: entry && { id: entry._storedId, ...entry, thumbnailUrl: '', _munchieJsonPath: key },
+  }];
+}
+
+/** The cached records for the current models root; empty if unusable. */
+function readCache() {
+  if (!cacheFile) return new Map();
+  try {
+    const cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+    if (cache.version !== CACHE_VERSION || cache.root !== modelsRoot) return new Map();
+    return new Map(cache.records.map(parseRecord));
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.warn(`[modelIndex] Ignoring the index cache: ${e.message}`);
+    return new Map();
+  }
+}
+
+async function writeCache(target) {
+  const root = modelsRoot;
+  const yieldNow = makeYielder();
+  const records = [];
+  for (const [file, state] of known) {
+    let record = null;
+    const entry = entries.get(file);
+    if (entry) {
+      // Derived again on load
+      const { id, thumbnailUrl, _munchieJsonPath, ...stored } = entry;
+      record = stored;
+    }
+    records.push(JSON.stringify([path.relative(root, file), state.mtimeMs, state.size, record]));
+    await yieldNow();
+    if (root !== modelsRoot) return; // another library was loaded meanwhile
+  }
+  const header = JSON.stringify({ version: CACHE_VERSION, root }).slice(0, -1);
+  const tmp = `${target}.${process.pid}.tmp`;
+  try {
+    await fs.promises.mkdir(path.dirname(target), { recursive: true });
+    await fs.promises.writeFile(tmp, `${header},"records":[\n${records.join(',\n')}\n]}\n`);
+    await fs.promises.rename(tmp, target);
+  } catch (e) {
+    await fs.promises.unlink(tmp).catch(() => {});
+    throw e;
   }
 }
 
@@ -262,19 +443,83 @@ function scanDirectory(directory) {
 // ---------------------------------------------------------------------------
 
 /**
- * Build (or rebuild) the full index from disk.
+ * Where to persist the index, or null to keep it in memory only.
+ * @param {string|null} file
+ */
+function configureCache(file) {
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  cacheChanged = false;
+  cacheFile = file;
+}
+
+/** Write the cache file now. Failing to is logged, never thrown. */
+async function saveCache() {
+  if (saving) {
+    await saving;
+    if (!cacheChanged) return;
+  }
+  if (!cacheFile || !modelsRoot) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  cacheChanged = false;
+  saving = writeCache(cacheFile)
+    .catch((e) => console.warn(`[modelIndex] Could not save the index cache: ${e.message}`))
+    .finally(() => { saving = null; });
+  await saving;
+}
+
+/**
+ * Build (or rebuild) the full index from disk, reading every sidecar.
  * @param {string} absoluteModelsPath - absolute path to the models root
  */
 function buildIndex(absoluteModelsPath) {
   const start = Date.now();
-  modelsRoot = path.resolve(absoluteModelsPath);
-  entries = new Map();
-  pathsByStoredId = new Map();
-  pathById = new Map();
-  brokenByPath = new Map();
-  scanDirectory(modelsRoot);
-  for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
+  reset(absoluteModelsPath);
+  fill(new Map());
+  scheduleSave();
   console.log(`[modelIndex] Index built: ${entries.size} model(s) in ${Date.now() - start}ms`);
+}
+
+/**
+ * Build the index, reading only the sidecars the cache file does not cover.
+ * @returns {{ reused: number, read: number, removed: number }}
+ */
+function loadIndex(absoluteModelsPath) {
+  const start = Date.now();
+  reset(absoluteModelsPath);
+  const stats = fill(readCache());
+  if (stats.read || stats.removed) scheduleSave();
+  console.log(`[modelIndex] Index loaded: ${entries.size} model(s) in ${Date.now() - start}ms ` +
+    `(${stats.reused} from cache, ${stats.read} read)`);
+  return stats;
+}
+
+/**
+ * Bring the index in line with the disk without blocking the server: only new,
+ * changed and removed sidecars are read, unless `force` is set.
+ * @param {string} absoluteModelsPath
+ * @param {{ force?: boolean, yieldNow?: () => Promise<void> }} [options]
+ * @returns {Promise<{ read: number, removed: number }>}
+ */
+async function sync(absoluteModelsPath, { force = false, yieldNow = makeYielder() } = {}) {
+  if (path.resolve(absoluteModelsPath) !== modelsRoot) reset(absoluteModelsPath);
+  const stats = { read: 0, removed: 0 };
+  const visited = new Set();
+  const steps = walk(modelsRoot, (file, modelPresent) => {
+    visited.add(file);
+    if (!force && isUnchanged(known.get(file), statOf(file), modelPresent)) return;
+    refresh(file);
+    stats.read++;
+  });
+  while (!steps.next().done) await yieldNow();
+  // Not seen by the walk: gone, or added while it ran. refresh() tells which.
+  for (const file of new Set([...known.keys(), ...brokenByPath.keys()])) {
+    if (visited.has(file)) continue;
+    if (refresh(file) === null && !known.has(file)) stats.removed++;
+    await yieldNow();
+  }
+  return stats;
 }
 
 /** Alias for buildIndex — rebuild the entire index from scratch. */
@@ -291,12 +536,31 @@ function toClientEntry(entry) {
   return clientEntry;
 }
 
+/** Listed sidecar paths, in the order a rebuild would list them. */
+function listedPaths() {
+  if (!order) {
+    order = Array.from(entries.keys(), (p) => [p.split(path.sep).join('\0'), p])
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([, p]) => p);
+  }
+  return order;
+}
+
 /**
  * Get all lightweight entries as an array (for /api/models).
  * Strips internal bookkeeping fields before returning.
  */
 function getAll() {
-  return Array.from(entries.values(), toClientEntry);
+  return listedPaths().map((p) => toClientEntry(entries.get(p)));
+}
+
+/** Id and sidecar path of every model flagged hidden. */
+function getHidden() {
+  const hidden = [];
+  for (const [jsonPath, entry] of entries) {
+    if (entry.hidden) hidden.push({ id: entry.id, jsonPath });
+  }
+  return hidden;
 }
 
 /**
@@ -351,13 +615,17 @@ function idForNewModel(preferredId, munchieJsonPath) {
  */
 function refresh(munchieJsonPath) {
   const key = path.resolve(munchieJsonPath);
-  brokenByPath.delete(key);
-  const lightweight = readEntry(key);
-  const previousStoredId = detach(key);
-  if (lightweight) attach(key, lightweight);
-  if (previousStoredId) assignIds(previousStoredId);
-  if (lightweight && lightweight._storedId !== previousStoredId) assignIds(lightweight._storedId);
-  return lightweight ? lightweight.id : null;
+  const stat = modelsRoot && isSidecarPath(key) ? statOf(key) : null;
+  let entry = null;
+  if (stat) {
+    entry = load(key, stat);
+  } else {
+    known.delete(key);
+    brokenByPath.delete(key);
+  }
+  replace(key, entry);
+  scheduleSave();
+  return entry ? entry.id : null;
 }
 
 /**
@@ -382,7 +650,9 @@ function addFromDisk(munchieJsonPath) {
 function remove(id) {
   const key = pathById.get(id);
   if (!key) return false;
-  assignIds(detach(key));
+  known.delete(key);
+  replace(key, null);
+  scheduleSave();
   return true;
 }
 
@@ -398,13 +668,18 @@ function getModelsRoot() {
 
 /** Get all munchie.json absolute paths tracked by the index. */
 function getAllMunchieJsonPaths() {
-  return Array.from(entries.keys());
+  return [...listedPaths()];
 }
 
 module.exports = {
+  configureCache,
+  saveCache,
   buildIndex,
+  loadIndex,
+  sync,
   rebuild,
   getAll,
+  getHidden,
   getErrors,
   get,
   getMunchieJsonPath,
