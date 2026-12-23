@@ -171,6 +171,24 @@ describe('undoing a conversion', () => {
   });
 });
 
+describe('undoing when a converted model is gone for good', () => {
+  it('moves on to the older conversion instead of offering the same one forever', async () => {
+    seed('a.stl', { parsedImages: [png('a')] });
+    await rebuild();
+    const original = fs.readFileSync(sidecarPath('a.stl'), 'utf8');
+    await convert();
+    seed('b.stl', { parsedImages: [png('b')] });
+    await rebuild();
+    await convert();
+    fs.unlinkSync(sidecarPath('b.stl'));
+    expect((await undo()).body).toMatchObject({ missing: ['b-stl-munchie.json'] });
+    expect((await undo()).body).toMatchObject({ restored: 1 });
+    expect(fs.readFileSync(sidecarPath('a.stl'), 'utf8')).toBe(original);
+    const status = await request(app).get('/api/migration/status');
+    expect(status.body.snapshots.filter((s: any) => s.canUndo)).toEqual([]);
+  });
+});
+
 describe('while a restore or an undo is rewriting the library', () => {
   it.each(['restore', 'undoing the image conversion'])('refuses saves and keeps pictures (%s)', async (name) => {
     seed('a.stl', { parsedImages: [png('a')] });

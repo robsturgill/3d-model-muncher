@@ -548,6 +548,17 @@ function isAnotherModel(model, before) {
 }
 
 /**
+ * Whether undoing this run can still change anything. A run that was undone
+ * except for files that were not there comes back once one of them does, so
+ * that a model deleted for good does not stand in front of older runs.
+ */
+function canUndo(run, root) {
+  const { state, missing = [] } = run.manifest;
+  if (state === 'rolled-back' || readJournal(run).size === 0) return false;
+  return state !== 'partly-rolled-back' || missing.some((relative) => fs.existsSync(path.resolve(root, relative)));
+}
+
+/**
  * Put the converted sidecars of the newest run back as they were. Pictures stay
  * in .munchie_media/, and a sidecar changed since it was converted is kept in
  * the run directory before being replaced. One that now describes another model
@@ -559,7 +570,7 @@ async function rollback({ modelsRoot, backupRoot }) {
   try {
     const root = path.resolve(modelsRoot);
     const run = listRuns(backupRoot, root)
-      .find((r) => r.manifest.state !== 'rolled-back' && readJournal(r).size > 0);
+      .find((r) => canUndo(r, root));
     if (!run) throw new MigrationError('There is no conversion to undo.', 404);
 
     job = current;
@@ -606,6 +617,7 @@ async function rollback({ modelsRoot, backupRoot }) {
     // that were not there (unmounted share, moved folders) can be undone later.
     if (result.errors.length === 0) {
       run.manifest.state = result.missing.length > 0 ? 'partly-rolled-back' : 'rolled-back';
+      run.manifest.missing = result.missing;
       run.manifest.rolledBackAt = new Date().toISOString();
       saveManifest(run);
     }
@@ -637,7 +649,7 @@ function status({ modelsRoot, backupRoot }) {
       completedAt: completedAt || null,
       error: error || null,
       converted,
-      canUndo: state !== 'rolled-back' && converted > 0,
+      canUndo: canUndo(run, path.resolve(modelsRoot)),
       interrupted: !(running && job.snapshot === run.name) && (UNFINISHED.includes(state) || state === 'rolling-back'),
     };
   });
