@@ -229,9 +229,8 @@ export const ModelUploadDialog: React.FC<ModelUploadDialogProps> = ({ isOpen, on
 
               await applyCategoryAndTagsTo(rel, candidate);
 
-              const hasParsed = candidate && Array.isArray(candidate.parsedImages) && candidate.parsedImages.length > 0;
-              const hasUser = candidate && candidate.userDefined && Array.isArray(candidate.userDefined.images) && candidate.userDefined.images.length > 0;
-              if (!hasParsed && !hasUser) {
+              // The list entry is lightweight: it has no image arrays, only hasImages
+              if (!candidate?.hasImages) {
                 const modelUrl = candidate?.modelUrl;
                 if (modelUrl) {
                   let dataUrl: string | null = null;
