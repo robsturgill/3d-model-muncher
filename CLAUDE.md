@@ -56,12 +56,22 @@ npx vitest run tests/gcodeParser.test.ts
 
 These are plain CommonJS modules — no compilation step, require directly from `server.js`.
 
-- **`modelIndex.js`** — In-memory `Map<id, lightweightEntry>` built at startup via `buildIndex()`. Eliminates per-request filesystem scanning of all munchie.json files.
+- **`modelIndex.js`** — In-memory index built at startup via `buildIndex()`. Eliminates per-request filesystem scanning of all munchie.json files.
+  - **Keyed by sidecar path**, so same-named files in different folders (or copied folders) are all listed.
   - `getAll()` — returns all lightweight entries (used by `/api/models`)
-  - `get(id)` / `getMunchieJsonPath(id)` / `getAllMunchieJsonPaths()` — O(1) lookups
-  - `updateFromDisk(id, path)` / `addFromDisk(path)` / `remove(id)` — incremental mutations kept in sync by save/delete/upload endpoints
+  - `get(id)` / `getMunchieJsonPath(id)` / `getIdForPath(path)` / `getAllMunchieJsonPaths()` — O(1) lookups
+  - `refresh(path)` — re-reads one sidecar: adds, updates, or drops it when the sidecar or model file is gone. `updateFromDisk`, `addFromDisk` and `remove` are thin wrappers.
   - `rebuild()` — full rescan (used after bulk operations)
-  - Lightweight entries strip `parsedImages` and `userDefined.images` blobs; for v2 models they resolve `thumbnailUrl` directly to `/api/media/<filename>` to skip the thumbnail endpoint entirely.
+  - Lightweight entries strip `parsedImages` and `userDefined.images` blobs (use `hasImages` / `imageCount`); for v2 models they resolve `thumbnailUrl` directly to `/api/media/<filename>` to skip the thumbnail endpoint entirely.
+
+#### Model ids
+
+The `id` stored in a sidecar is kept as-is, so existing API clients and `collections.json` keep working. Ids must be unique, though:
+
+- When several sidecars store the same id, the oldest (`created`, then shortest path) keeps it; the others are listed as `<id>~<8 hex chars of md5(relative sidecar path)>`. The suffix is deterministic, and building the index never writes to disk.
+- The suffixed id is persisted when the app next writes that sidecar (save, regenerate, joining a collection), via `modelIndex.resolveId(path, storedId)`. **Any new code that writes a sidecar must do the same**, and code that compares a sidecar's id against `collections.json` must compare the resolved one.
+- Upload names a new model after its file; if that id is taken it stores the suffixed form (`idForNewModel`).
+- Regenerate keeps a sidecar's existing id.
 
 - **`imageExtractor.js`** — Extracts inline base64 images from munchie.json to `.munchie_media/`.
   - `extractImages(munchieJsonPath, modelsRoot)` — migrates one file; sets `imageVersion: 2`; idempotent (skips v2 files).
@@ -101,12 +111,16 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - A **group** is nested inside one collection and is presentational only (name + description). A model may belong to at most one group per collection.
 - **`modelIds` is authoritative.** `POST /api/collections` rejects a `groups` array referencing a model that is not in `modelIds` (400) rather than adding it. Omitting `groups` prunes group membership to match `modelIds`; omitting `modelIds` preserves the stored membership.
 - Empty groups are retained so a group that loses its last member keeps its name; the UI renders them with an empty state.
+- **Unknown member ids are reported, not skipped silently.** If an added id is not in the index, the server rescans the library once (the model may have been added outside the app). Ids that still match nothing are stored and returned as `unresolvedModelIds`.
+- **Deleting a model** (`DELETE /api/models/delete`, `POST /api/delete-models`) updates the index and prunes its id from every collection's `modelIds`, `groups[].modelIds` and `coverModelId`. Files removed outside the app are not pruned.
 - **Read paths must not normalize.** `loadCollections()` returns stored data verbatim; `toCollectionView()` shapes responses without persisting, and group ids are minted on write only. Normalizing on read made a write to one collection rewrite every other collection on disk, and made `GET` non-idempotent.
 - Cover precedence: `collection.images[0]` → `coverModelId` thumbnail → collage of member thumbnails → folder placeholder.
 
 ### API Endpoints of Note
 
-- `GET /api/models` — returns lightweight index entries (no image blobs). Supports server-side filtering/sorting/pagination: `?page=1&pageSize=50&search=...&category=...&tags=...&sort=name_asc&fileType=3mf&isPrinted=true&hasImages=true`.  `pageSize=0` returns all. Response: `{ models, total, page, pageSize, totalPages }`.
+- `GET /api/models` — returns lightweight index entries (no image blobs). Optional server-side filtering/sorting: `search`, `category`, `printStatus`, `license`, `fileType`, `tags`, `showHidden`, `showMissingImages`, `sort`, `ids`. With `page` / `pageSize` > 0 the response is `{ models, total, page, pageSize, totalPages }`; with `pageSize=0` or no `pageSize` it is a flat array.
+  - **Hidden models are included by default**; `showHidden=false` leaves them out. Do not make exclusion the default: collection members are hidden, and the client filters them itself so that "Show Hidden", collection views and covers work.
+  - `ids` is repeatable (`?ids=a&ids=b`) and returns only those models, hidden or not. Very large sets can exceed the URL length limit.
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
 - `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles v1 (decodes inline base64) and v2 (reads file from `.munchie_media/`). Not called for v2 models in the grid because the index resolves `/api/media/` URLs directly.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
