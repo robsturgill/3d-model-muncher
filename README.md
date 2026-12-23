@@ -34,7 +34,11 @@ Files you add, change or remove in `models/` outside the app appear after a scan
 
 ### Collections and groups
 
-A **collection** is a named set of models that lives across the whole library: it appears in the sidebar's Collection filter, hides its members from the main grid, and carries its own category, tags, and cover image. Set a cover by uploading one in the collection's edit drawer; without one, the cover is a collage of the first few members' thumbnails.
+A **collection** is a named set of models that lives across the whole library: it appears in the sidebar's Collection filter, keeps its members out of the main grid ("Show Hidden" brings them back), and carries its own category, tags, and cover image. "Hide model from view" is separate: collections never change it. Set a cover by uploading one in the collection's edit drawer; without one, the cover is a collage of the first few members' thumbnails.
+
+**Upgrading from an earlier version.** Collections used to set the "hidden" flag on their members. The first start clears that flag on models that are in a collection (they stay out of the grid as members) and leaves every other hidden model alone, so nothing appears that was not visible before. The two kinds of flag look the same: a member you had also hidden by hand will show up once you remove it from its last collection, as it did before. The changed files are listed in `.munchie-hidden-upgrade.json` in your models folder. Collection cover pictures are moved out of `collections.json` into `.munchie_media/`, with the original kept as `collections.json.pre-upgrade`; earlier versions of the app cannot show the moved pictures.
+
+**If `collections.json` is damaged**, the app shows an error and will not write over it. The previous versions are kept beside it (`collections.json.bak`, then `.bak.1` to `.bak.4`): copy one over the damaged file.
 
 A **group** lives inside a single collection and exists purely to reduce clutter — a bundle of variants shown as one expandable row. Groups have a name and description only, and a model can belong to at most one group per collection. Membership is driven by the collection: removing a model from the collection removes it from its group, and a group that loses its last member is kept so you can refill it.
 
@@ -145,7 +149,7 @@ The following fields are preserved and will NOT be overwritten by a regeneration
 - `category` — user-assigned category name
 - `notes` — freeform notes and comments
 - `license` — user-specified license information
-- `hidden` — whether the model is hidden from normal listings
+- `hidden` — whether you hid the model from normal listings (collection membership is kept in `collections.json`, not here)
 - `source` — optional source/origin information entered by the user
 - `price` — user-defined price or cost value
 - `related_files` — array of file paths associated with the model for download

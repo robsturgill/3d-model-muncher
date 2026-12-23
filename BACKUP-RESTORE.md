@@ -22,6 +22,12 @@ Back up and restore your model metadata (tags, notes, print status, etc.): every
    - **Merge** (default): Combine with existing collections by id (backup wins for conflicts; new items get ids if missing)
    - **Replace**: Overwrite existing `data/collections.json` with the backup version
 
+(`COLLECTIONS_FILE`, if set, is the file backed up and restored instead of `data/collections.json`.)
+
+Restored collections are checked first. Small faults are repaired (duplicate ids, group members that are not in the collection); entries that are not collections are skipped and listed in the result, and if none is usable your collections are left as they are. A damaged `collections.json` is never written over: repair it or copy `collections.json.bak` over it, then restore again.
+
+Backups made before collection membership stopped using the "hidden" flag have that flag cleared on restored models that are in a collection. Newer backups are restored exactly, so members you hid by hand stay hidden.
+
 ## What a Restore Does
 
 - Writes the pictures first, then the metadata files, then collections.
