@@ -74,3 +74,89 @@ describe('GET /api/models and hidden models', () => {
   });
 });
 
+describe('sidecars that share an id', () => {
+  const FIRST = 'uploads/part.stl';
+  const SECOND = 'folderA/part.stl';
+
+  beforeEach(async () => {
+    seed(FIRST, { id: 'part', notes: 'first', created: '2026-01-01T00:00:00.000Z' });
+    seed(SECOND, { id: 'part', notes: 'second', created: '2026-02-01T00:00:00.000Z' });
+    await reindex();
+  });
+
+  async function byPath() {
+    return Object.fromEntries((await list()).map(m => [m.filePath.replace(/\\/g, '/'), m.id as string]));
+  }
+
+  it('lists both, the older one keeping the id, without rewriting either file', async () => {
+    const before = fs.readFileSync(sidecarPath(SECOND), 'utf8');
+    const listed = await byPath();
+    expect(Object.keys(listed).sort()).toEqual([SECOND, FIRST]);
+    expect(listed[FIRST]).toBe('part');
+    expect(listed[SECOND]).toMatch(/^part~[0-9a-f]{8}$/);
+    await reindex();
+    expect(await byPath()).toEqual(listed);
+    expect(fs.readFileSync(sidecarPath(SECOND), 'utf8')).toBe(before);
+  });
+
+  it('loads and saves each one by its own id', async () => {
+    const second = (await byPath())[SECOND];
+    const loaded = await request(app).get('/api/load-model').query({ id: second });
+    expect(loaded.body.notes).toBe('second');
+    expect(loaded.body.id).toBe(second);
+
+    const saved = await request(app).post('/api/save-model').send({ id: second, notes: 'edited' });
+    expect(saved.body.refreshedModel.id).toBe(second);
+    expect(readSidecar(SECOND).notes).toBe('edited');
+    expect(readSidecar(FIRST).notes).toBe('first');
+    expect((await byPath())[SECOND]).toBe(second);
+  });
+
+  it('returns the listed id when a sidecar is loaded by path', async () => {
+    const second = (await byPath())[SECOND];
+    const res = await request(app).get('/api/load-model').query({ filePath: 'folderA/part-stl-munchie.json' });
+    expect(res.body.id).toBe(second);
+  });
+
+  it('keeps both ids when regenerating by path', async () => {
+    const before = await byPath();
+    const res = await request(app).post('/api/regenerate-munchie-files').send({ filePaths: [SECOND] });
+    expect(res.body.processed).toBe(1);
+    expect(await byPath()).toEqual(before);
+  });
+
+  it('regenerates the right file by id', async () => {
+    const second = (await byPath())[SECOND];
+    const before = fs.readFileSync(sidecarPath(FIRST), 'utf8');
+    const res = await request(app).post('/api/regenerate-munchie-files').send({ modelIds: [second] });
+    expect(res.body.processed).toBe(1);
+    expect(readSidecar(SECOND).id).toBe(second);
+    expect(fs.readFileSync(sidecarPath(FIRST), 'utf8')).toBe(before);
+  });
+});
+
+describe('uploading the same file name into two folders', () => {
+  it('lists both under distinct ids written to their sidecars', async () => {
+    for (const folder of ['folderA', 'folderB']) {
+      const res = await request(app).post('/api/upload-models')
+        .field('destinations', JSON.stringify([folder]))
+        .attach('files', Buffer.from('solid part\nendsolid part\n'), 'part.stl');
+      expect(res.body.success).toBe(true);
+    }
+    const listed = await ids();
+    expect(listed).toHaveLength(2);
+    expect(readSidecar('folderA/part.stl').id).toBe('part');
+    expect(readSidecar('folderB/part.stl').id).toMatch(/^part~[0-9a-f]{8}$/);
+    expect(listed).toEqual([readSidecar('folderA/part.stl').id, readSidecar('folderB/part.stl').id].sort());
+  });
+
+  it('handles two same-named files in one batch', async () => {
+    const res = await request(app).post('/api/upload-models')
+      .field('destinations', JSON.stringify(['folderA', 'folderB']))
+      .attach('files', Buffer.from('solid one\nendsolid one\n'), 'part.stl')
+      .attach('files', Buffer.from('solid two\nendsolid two\n'), 'part.stl');
+    expect(res.body.success).toBe(true);
+    expect(new Set(await ids()).size).toBe(2);
+  });
+});
+

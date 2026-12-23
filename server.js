@@ -280,6 +280,12 @@ function saveCollections(collections) {
   }
 }
 
+// Build the index if it is empty, or was built for a different models directory.
+function ensureModelIndex() {
+  const root = path.resolve(getAbsoluteModelsPath());
+  if (modelIndex.size() === 0 || modelIndex.getModelsRoot() !== root) modelIndex.buildIndex(root);
+}
+
 // Reconcile model hidden flags: any model that is not a member of any collection
 // should not remain hidden. We scan all collections to compute the complete set
 // of member IDs, then iterate munchie files and clear `hidden` when an ID is
@@ -296,6 +302,7 @@ function reconcileHiddenFlags() {
       }
     }
 
+    ensureModelIndex();
     const modelsRoot = getAbsoluteModelsPath();
     (function scan(dir) {
       let entries = [];
@@ -308,11 +315,12 @@ function reconcileHiddenFlags() {
             const raw = fs.readFileSync(full, 'utf8');
             const data = raw ? JSON.parse(raw) : null;
             if (!data || typeof data !== 'object') continue;
-            const id = data.id;
-            if (!id || typeof id !== 'string') continue;
+            if (!data.id || typeof data.id !== 'string') continue;
+            const id = modelIndex.resolveId(full, data.id);
             // If currently hidden but not in any collection, unhide
             if (data.hidden === true && !inAnyCollection.has(id)) {
               data.hidden = false;
+              data.id = id;
               try { data.lastModified = new Date().toISOString(); } catch {}
               const safeTarget = protectModelFileWrite(full);
               const tmp = safeTarget + '.tmp';
@@ -683,8 +691,10 @@ app.post('/api/save-model', async (req, res) => {
   try {
     // If an id was provided without a filePath, use the in-memory index for fast lookup
     let absoluteFilePath;
+    ensureModelIndex();
     if (!filePath && id) {
       let indexedPath = modelIndex.getMunchieJsonPath(id);
+      if (indexedPath && !fs.existsSync(indexedPath)) indexedPath = null;
       // Fallback to filesystem walk if not in index (e.g. tests, stale index)
       if (!indexedPath) {
         const modelsRoot = getAbsoluteModelsPath();
@@ -1036,6 +1046,8 @@ app.post('/api/save-model', async (req, res) => {
     // readers seeing a truncated/partial file during concurrent writes.
     // Protect against accidental writes to raw model files
     const safeTargetPath = protectModelFileWrite(absoluteFilePath);
+    // Persist a suffixed id while we are writing this sidecar anyway
+    if (updated.id) updated.id = modelIndex.resolveId(safeTargetPath, updated.id);
     const tmpPath = safeTargetPath + '.tmp';
     fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2), 'utf8');
     fs.renameSync(tmpPath, safeTargetPath);
@@ -1065,10 +1077,7 @@ app.post('/api/save-model', async (req, res) => {
     }
 
     // Keep the in-memory index in sync after save
-    const savedId = updated.id || (refreshedModel && refreshedModel.id) || id;
-    if (savedId) {
-      modelIndex.updateFromDisk(savedId, safeTargetPath);
-    }
+    modelIndex.refresh(safeTargetPath);
 
     // Return cleaned/rejected related_files and refreshedModel for client feedback
     res.json({ success: true, cleaned_related_files: cleanChanges.related_files || [], rejected_related_files: rejectedRelatedFiles, refreshedModel: imageExtractor.translateV2ToUrls(refreshedModel) });
@@ -1087,12 +1096,9 @@ app.post('/api/save-model', async (req, res) => {
 //   sort (none|name_asc|name_desc|modified_asc|modified_desc)
 app.get('/api/models', async (req, res) => {
   try {
-    // If the index is empty (e.g. first request before startup finished, or
-    // tests that import app without calling buildIndex), build it now.
-    if (modelIndex.size() === 0) {
-      const absolutePath = getAbsoluteModelsPath();
-      modelIndex.buildIndex(absolutePath);
-    }
+    // Covers a first request before startup finished, tests that import app
+    // without calling buildIndex, and a changed models directory.
+    ensureModelIndex();
 
     let models = modelIndex.getAll();
 
@@ -1227,10 +1233,7 @@ app.get('/api/models', async (req, res) => {
 // needed by the filter sidebar without loading all models.
 app.get('/api/models/meta', (req, res) => {
   try {
-    if (modelIndex.size() === 0) {
-      const absolutePath = getAbsoluteModelsPath();
-      modelIndex.buildIndex(absolutePath);
-    }
+    ensureModelIndex();
     const all = modelIndex.getAll();
     const tagSet = new Set();
     let totalModels = all.length;
@@ -1591,6 +1594,10 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
     }
 
     scanForModels(modelsDir);
+    ensureModelIndex();
+    // Looked up before any file changes, so ids mean what the client last saw
+    const requestedPaths = new Map((Array.isArray(modelIds) ? modelIds : [])
+      .map(id => [id, modelIndex.getMunchieJsonPath(id)]));
 
     // Helper to regenerate from an absolute model file path and target jsonPath
     async function regenerateFromPaths(modelFilePath, jsonPath, idForModel) {
@@ -1631,7 +1638,11 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
         }
 
         // Preserve STL printSettings (user-managed) but let 3MF refresh them from parsed metadata
-        let mergedMetadata = { ...newMetadata, ...userDataBackup, id: idForModel, hash };
+        // Keep the id the model already has: collections refer to it
+        const stableId = currentData.id
+          ? modelIndex.resolveId(jsonPath, currentData.id)
+          : modelIndex.idForNewModel(idForModel, jsonPath);
+        let mergedMetadata = { ...newMetadata, ...userDataBackup, id: stableId, hash };
         try {
           const lower = String(modelFilePath).toLowerCase();
           if (lower.endsWith('.stl')) {
@@ -1721,7 +1732,10 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
     // First, handle any requested modelIds (existing munchie-based regeneration)
     if (Array.isArray(modelIds) && modelIds.length > 0) {
       for (const modelId of modelIds) {
-        const model = allModels.find(m => m.id === modelId);
+        const indexedPath = requestedPaths.get(modelId);
+        const model = indexedPath
+          ? allModels.find(m => path.resolve(m.jsonPath) === indexedPath)
+          : allModels.find(m => m.id === modelId);
         if (!model) {
           errors.push({ modelId, error: 'Model not found' });
           continue;
@@ -1796,6 +1810,7 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
     if (!fs.existsSync(uploadsDir)) fs.mkdirSync(uploadsDir, { recursive: true });
 
     const { parse3MF, parseSTL, computeMD5 } = require('./dist-backend/utils/threeMFToJson');
+    ensureModelIndex();
 
   const saved = [];
   const processed = [];
@@ -1888,7 +1903,9 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
           }
 
           const jsonPath = path.join(modelsDir, jsonRel);
-          const derivedId = path.basename(rel).replace(/\.3mf$/i, '').replace(/\.stl$/i, '');
+          // The file name, unless a model elsewhere already uses it as its id
+          const derivedId = modelIndex.idForNewModel(
+            path.basename(rel).replace(/\.3mf$/i, '').replace(/\.stl$/i, ''), jsonPath);
 
           const fileBuf = fs.readFileSync(modelFilePath);
           const hash = computeMD5(fileBuf);
@@ -1925,6 +1942,8 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
           if (!fs.existsSync(jdir)) fs.mkdirSync(jdir, { recursive: true });
           fs.writeFileSync(jsonPath, JSON.stringify(mergedMetadata, null, 2), 'utf8');
           await postProcessMunchieFile(jsonPath);
+          // Visible to the id check for the next file in this batch
+          modelIndex.refresh(jsonPath);
           processed.push(jsonRel);
         } catch (e) {
           errors.push({ file: base, error: e && e.message ? e.message : String(e) });
@@ -2412,6 +2431,7 @@ app.get('/api/load-model', async (req, res) => {
 
     // Fast path: use the in-memory index for id-based lookups
     if (id && typeof id === 'string' && id.trim().length > 0) {
+      ensureModelIndex();
       const jsonPath = modelIndex.getMunchieJsonPath(id);
       if (jsonPath) {
         try {
@@ -2420,6 +2440,7 @@ app.get('/api/load-model', async (req, res) => {
           // Ensure filePath/modelUrl are set (index knows them)
           const indexed = modelIndex.get(id);
           if (indexed) {
+            parsed.id = indexed.id;
             parsed.filePath = indexed.filePath;
             parsed.modelUrl = indexed.modelUrl;
           }
@@ -2503,6 +2524,7 @@ app.get('/api/load-model', async (req, res) => {
 
     // Read and parse the JSON file
     const modelData = JSON.parse(fileContent);
+    if (modelData && modelData.id) modelData.id = modelIndex.resolveId(fullPath, modelData.id);
     res.json(imageExtractor.translateV2ToUrls(modelData));
   } catch (error) {
     console.error('Error loading model:', error);

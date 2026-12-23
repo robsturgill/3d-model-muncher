@@ -5,13 +5,31 @@
  * /api/models no longer needs to recursively read every munchie.json
  * on every request.  The index is kept in sync via explicit
  * update/add/remove calls from the mutation endpoints.
+ *
+ * Entries are keyed by the sidecar (munchie.json) path, so two files with the
+ * same name, or two sidecars carrying the same `id`, are both listed.
+ *
+ * Clients still address models by id, which therefore has to be unique:
+ *   - a sidecar whose `id` nobody else uses keeps it unchanged;
+ *   - when several share one, the oldest (`created`, then shortest path) keeps
+ *     it and the others are listed as `<id>~<8 hex chars of their path>`.
+ * Building the index never writes to disk. The suffixed id is stored in the
+ * sidecar the next time the app writes that file (see `resolveId`), so it
+ * stays put once anything such as a collection refers to it.
  */
 
 const fs = require('fs');
 const path = require('path');
+const crypto = require('crypto');
 
-/** @type {Map<string, object>} id -> lightweight entry */
-let index = new Map();
+/** @type {Map<string, object>} sidecar path -> lightweight entry */
+let entries = new Map();
+
+/** @type {Map<string, Set<string>>} id as stored on disk -> sidecar paths */
+let pathsByStoredId = new Map();
+
+/** @type {Map<string, string>} id as listed -> sidecar path */
+let pathById = new Map();
 
 /** Absolute path to the models root directory */
 let modelsRoot = '';
@@ -54,6 +72,8 @@ function toLightweight(model, munchieJsonPath) {
     thumbnailUrl: '',
     // Internal bookkeeping — not sent to the client
     _munchieJsonPath: munchieJsonPath,
+    _storedId: model.id,
+    _resolvedThumbnailUrl: '',
   };
 
   entry.imageVersion = model.imageVersion || 1;
@@ -64,29 +84,23 @@ function toLightweight(model, munchieJsonPath) {
   entry.imageCount = parsedCount + userImages.length;
   entry.hasImages = entry.imageCount > 0;
   entry.thumbnailDescriptor = (model.userDefined && model.userDefined.thumbnail) || (parsedCount > 0 ? 'parsed:0' : '');
-  if (entry.hasImages && entry.id) {
-    if (model.imageVersion === 2) {
-      // Resolve the thumbnail filename directly from image arrays (available now, not stored in index)
-      const desc = entry.thumbnailDescriptor;
-      let mediaFile = null;
-      if (desc.startsWith('parsed:')) {
-        const idx = parseInt(desc.split(':')[1] || '', 10);
-        if (!isNaN(idx) && Array.isArray(model.parsedImages) && model.parsedImages[idx]) {
-          mediaFile = model.parsedImages[idx];
-        }
-      } else if (desc.startsWith('user:')) {
-        const idx = parseInt(desc.split(':')[1] || '', 10);
-        if (!isNaN(idx) && Array.isArray(model.userDefined && model.userDefined.images) && model.userDefined.images[idx]) {
-          const imgEntry = model.userDefined.images[idx];
-          mediaFile = (typeof imgEntry === 'object' && imgEntry.file) ? imgEntry.file : null;
-        }
+  if (entry.hasImages && model.imageVersion === 2) {
+    // Resolve the thumbnail filename directly from image arrays (available now, not stored in index)
+    const desc = entry.thumbnailDescriptor;
+    let mediaFile = null;
+    if (desc.startsWith('parsed:')) {
+      const idx = parseInt(desc.split(':')[1] || '', 10);
+      if (!isNaN(idx) && Array.isArray(model.parsedImages) && model.parsedImages[idx]) {
+        mediaFile = model.parsedImages[idx];
       }
-      entry.thumbnailUrl = mediaFile
-        ? `/api/media/${encodeURIComponent(mediaFile)}`
-        : `/api/model-thumbnail/${encodeURIComponent(entry.id)}`;
-    } else {
-      entry.thumbnailUrl = `/api/model-thumbnail/${encodeURIComponent(entry.id)}`;
+    } else if (desc.startsWith('user:')) {
+      const idx = parseInt(desc.split(':')[1] || '', 10);
+      if (!isNaN(idx) && Array.isArray(model.userDefined && model.userDefined.images) && model.userDefined.images[idx]) {
+        const imgEntry = model.userDefined.images[idx];
+        mediaFile = (typeof imgEntry === 'object' && imgEntry.file) ? imgEntry.file : null;
+      }
     }
+    if (mediaFile) entry._resolvedThumbnailUrl = `/api/media/${encodeURIComponent(mediaFile)}`;
   }
 
   return entry;
@@ -135,44 +149,92 @@ function deriveModelPaths(munchieFileName, munchieFullPath, absoluteModelsPath) 
   };
 }
 
+/** The id a sidecar gets when `id` is already taken by another one. */
+function suffixedId(id, munchieJsonPath) {
+  const relative = path.relative(modelsRoot, munchieJsonPath).replace(/\\/g, '/');
+  return `${id}~${crypto.createHash('md5').update(relative).digest('hex').slice(0, 8)}`;
+}
+
+/** Order in which sidecars sharing an id get to keep it. */
+function compareClaim(a, b) {
+  const created = (p) => entries.get(p).created || '\uffff';
+  return String(created(a)).localeCompare(String(created(b))) || a.length - b.length || a.localeCompare(b);
+}
+
+/** (Re)assign the listed ids of every sidecar that stores `storedId`. */
+function assignIds(storedId) {
+  const paths = Array.from(pathsByStoredId.get(storedId) || []).sort(compareClaim);
+  paths.forEach((p, position) => {
+    const entry = entries.get(p);
+    entry.id = position === 0 ? storedId : suffixedId(storedId, p);
+    entry.thumbnailUrl = entry.hasImages
+      ? entry._resolvedThumbnailUrl || `/api/model-thumbnail/${encodeURIComponent(entry.id)}`
+      : '';
+    pathById.set(entry.id, p);
+  });
+}
+
+/** Forget a sidecar without reassigning the ids of the others that share its id. */
+function detach(key) {
+  const entry = entries.get(key);
+  if (!entry) return null;
+  const siblings = pathsByStoredId.get(entry._storedId);
+  for (const p of siblings) pathById.delete(entries.get(p).id);
+  siblings.delete(key);
+  if (siblings.size === 0) pathsByStoredId.delete(entry._storedId);
+  entries.delete(key);
+  return entry._storedId;
+}
+
+function attach(key, entry) {
+  entries.set(key, entry);
+  if (!pathsByStoredId.has(entry._storedId)) pathsByStoredId.set(entry._storedId, new Set());
+  pathsByStoredId.get(entry._storedId).add(key);
+}
+
+/** Read one sidecar into a lightweight entry, or null if it should not be listed. */
+function readEntry(munchieJsonPath) {
+  try {
+    const raw = fs.readFileSync(munchieJsonPath, 'utf8');
+    if (!raw || raw.trim().length === 0) return null;
+    const model = JSON.parse(raw);
+
+    const paths = deriveModelPaths(path.basename(munchieJsonPath), munchieJsonPath, modelsRoot);
+    if (!paths) return null;
+
+    model.filePath = paths.filePath;
+    model.modelUrl = paths.modelUrl;
+
+    const lightweight = toLightweight(model, munchieJsonPath);
+    return lightweight.id ? lightweight : null;
+  } catch (e) {
+    if (e.code !== 'ENOENT') console.error(`[modelIndex] Error reading ${munchieJsonPath}:`, e.message);
+    return null;
+  }
+}
+
 /**
  * Recursively scan `directory` for munchie.json files and add each to the index.
  */
-function scanDirectory(directory, absoluteModelsPath) {
-  let entries;
+function scanDirectory(directory) {
+  let dirents;
   try {
-    entries = fs.readdirSync(directory, { withFileTypes: true });
+    dirents = fs.readdirSync(directory, { withFileTypes: true });
   } catch (e) {
     console.warn(`[modelIndex] Unable to read directory ${directory}:`, e.message);
     return;
   }
 
-  for (const entry of entries) {
+  for (const entry of dirents) {
     const fullPath = path.join(directory, entry.name);
 
     if (entry.isDirectory()) {
       // Skip hidden directories (like .munchie_media)
       if (entry.name.startsWith('.')) continue;
-      scanDirectory(fullPath, absoluteModelsPath);
+      scanDirectory(fullPath);
     } else if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-      try {
-        const fileContent = fs.readFileSync(fullPath, 'utf8');
-        if (!fileContent || fileContent.trim().length === 0) continue;
-        const model = JSON.parse(fileContent);
-
-        const paths = deriveModelPaths(entry.name, fullPath, absoluteModelsPath);
-        if (!paths) continue;
-
-        model.filePath = paths.filePath;
-        model.modelUrl = paths.modelUrl;
-
-        const lightweight = toLightweight(model, fullPath);
-        if (lightweight.id) {
-          index.set(lightweight.id, lightweight);
-        }
-      } catch (e) {
-        console.error(`[modelIndex] Error reading ${fullPath}:`, e.message);
-      }
+      const lightweight = readEntry(fullPath);
+      if (lightweight) attach(fullPath, lightweight);
     }
   }
 }
@@ -187,10 +249,13 @@ function scanDirectory(directory, absoluteModelsPath) {
  */
 function buildIndex(absoluteModelsPath) {
   const start = Date.now();
-  modelsRoot = absoluteModelsPath;
-  index = new Map();
-  scanDirectory(absoluteModelsPath, absoluteModelsPath);
-  console.log(`[modelIndex] Index built: ${index.size} model(s) in ${Date.now() - start}ms`);
+  modelsRoot = path.resolve(absoluteModelsPath);
+  entries = new Map();
+  pathsByStoredId = new Map();
+  pathById = new Map();
+  scanDirectory(modelsRoot);
+  for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
+  console.log(`[modelIndex] Index built: ${entries.size} model(s) in ${Date.now() - start}ms`);
 }
 
 /** Alias for buildIndex — rebuild the entire index from scratch. */
@@ -202,68 +267,77 @@ function rebuild() {
   buildIndex(modelsRoot);
 }
 
+function toClientEntry(entry) {
+  const { _munchieJsonPath, _storedId, _resolvedThumbnailUrl, ...clientEntry } = entry;
+  return clientEntry;
+}
+
 /**
  * Get all lightweight entries as an array (for /api/models).
  * Strips internal bookkeeping fields before returning.
  */
 function getAll() {
-  const results = [];
-  for (const entry of index.values()) {
-    const { _munchieJsonPath, ...clientEntry } = entry;
-    results.push(clientEntry);
-  }
-  return results;
+  return Array.from(entries.values(), toClientEntry);
 }
 
 /** Get a single lightweight entry by id. */
 function get(id) {
-  const entry = index.get(id);
-  if (!entry) return null;
-  const { _munchieJsonPath, ...clientEntry } = entry;
-  return clientEntry;
+  const entry = entries.get(pathById.get(id));
+  return entry ? toClientEntry(entry) : null;
 }
 
 /** Get the absolute munchie.json path for a model id (for fast file lookup). */
 function getMunchieJsonPath(id) {
-  const entry = index.get(id);
-  return entry ? entry._munchieJsonPath : null;
+  return pathById.get(id) || null;
+}
+
+/** The id under which the sidecar at this path is listed, or null. */
+function getIdForPath(munchieJsonPath) {
+  const entry = entries.get(path.resolve(munchieJsonPath));
+  return entry ? entry.id : null;
 }
 
 /**
- * Update an existing entry.  Reads the munchie.json from disk and rebuilds
- * the lightweight entry so the index stays consistent.
+ * The id a sidecar should be read or written with, given the one it stores.
+ * Differs from `storedId` only when another sidecar holds that id.
+ */
+function resolveId(munchieJsonPath, storedId) {
+  const entry = entries.get(path.resolve(munchieJsonPath));
+  return entry && entry._storedId === storedId ? entry.id : storedId;
+}
+
+/** An id for a sidecar about to be created at `munchieJsonPath`. */
+function idForNewModel(preferredId, munchieJsonPath) {
+  const key = path.resolve(munchieJsonPath);
+  const takenElsewhere =
+    Array.from(pathsByStoredId.get(preferredId) || []).some(p => p !== key) ||
+    (pathById.has(preferredId) && pathById.get(preferredId) !== key);
+  return takenElsewhere ? suffixedId(preferredId, key) : preferredId;
+}
+
+/**
+ * Re-read one sidecar: adds it, updates it, or drops it when the sidecar or its
+ * model file is gone. Returns the listed id, or null.
+ * @param {string} munchieJsonPath
+ */
+function refresh(munchieJsonPath) {
+  const key = path.resolve(munchieJsonPath);
+  const lightweight = readEntry(key);
+  const previousStoredId = detach(key);
+  if (lightweight) attach(key, lightweight);
+  if (previousStoredId) assignIds(previousStoredId);
+  if (lightweight && lightweight._storedId !== previousStoredId) assignIds(lightweight._storedId);
+  return lightweight ? lightweight.id : null;
+}
+
+/**
+ * Update an existing entry from disk.
  * @param {string} id
  * @param {string} [munchieJsonPath] - if known, skip the lookup
  */
 function updateFromDisk(id, munchieJsonPath) {
   const jsonPath = munchieJsonPath || getMunchieJsonPath(id);
-  if (!jsonPath) return false;
-
-  try {
-    const raw = fs.readFileSync(jsonPath, 'utf8');
-    if (!raw || raw.trim().length === 0) return false;
-    const model = JSON.parse(raw);
-
-    const fileName = path.basename(jsonPath);
-    const paths = deriveModelPaths(fileName, jsonPath, modelsRoot);
-    if (!paths) {
-      // Model file no longer exists — remove from index
-      index.delete(id);
-      return false;
-    }
-
-    model.filePath = paths.filePath;
-    model.modelUrl = paths.modelUrl;
-
-    const lightweight = toLightweight(model, jsonPath);
-    if (lightweight.id) {
-      index.set(lightweight.id, lightweight);
-    }
-    return true;
-  } catch (e) {
-    console.error(`[modelIndex] updateFromDisk error for ${id}:`, e.message);
-    return false;
-  }
+  return !!jsonPath && refresh(jsonPath) !== null;
 }
 
 /**
@@ -271,37 +345,20 @@ function updateFromDisk(id, munchieJsonPath) {
  * @param {string} munchieJsonPath - absolute path
  */
 function addFromDisk(munchieJsonPath) {
-  try {
-    const raw = fs.readFileSync(munchieJsonPath, 'utf8');
-    if (!raw || raw.trim().length === 0) return null;
-    const model = JSON.parse(raw);
-
-    const fileName = path.basename(munchieJsonPath);
-    const paths = deriveModelPaths(fileName, munchieJsonPath, modelsRoot);
-    if (!paths) return null;
-
-    model.filePath = paths.filePath;
-    model.modelUrl = paths.modelUrl;
-
-    const lightweight = toLightweight(model, munchieJsonPath);
-    if (lightweight.id) {
-      index.set(lightweight.id, lightweight);
-    }
-    return lightweight.id || null;
-  } catch (e) {
-    console.error(`[modelIndex] addFromDisk error for ${munchieJsonPath}:`, e.message);
-    return null;
-  }
+  return refresh(munchieJsonPath);
 }
 
 /** Remove a model from the index by id. */
 function remove(id) {
-  return index.delete(id);
+  const key = pathById.get(id);
+  if (!key) return false;
+  assignIds(detach(key));
+  return true;
 }
 
 /** Return the current number of indexed models. */
 function size() {
-  return index.size;
+  return entries.size;
 }
 
 /** Get the models root path. */
@@ -311,11 +368,7 @@ function getModelsRoot() {
 
 /** Get all munchie.json absolute paths tracked by the index. */
 function getAllMunchieJsonPaths() {
-  const paths = [];
-  for (const entry of index.values()) {
-    if (entry._munchieJsonPath) paths.push(entry._munchieJsonPath);
-  }
-  return paths;
+  return Array.from(entries.keys());
 }
 
 module.exports = {
@@ -325,6 +378,10 @@ module.exports = {
   get,
   getMunchieJsonPath,
   getAllMunchieJsonPaths,
+  getIdForPath,
+  resolveId,
+  idForNewModel,
+  refresh,
   updateFromDisk,
   addFromDisk,
   remove,
