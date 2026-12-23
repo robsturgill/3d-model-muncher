@@ -10,6 +10,12 @@ const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex'
 
 const isSidecarName = (name) => name.endsWith('-munchie.json');
 
+/** Whether `target` is below `root`. Also right when `root` is a drive root. */
+function isInside(root, target) {
+  const relative = path.relative(root, target);
+  return relative !== '' && relative.split(path.sep)[0] !== '..' && !path.isAbsolute(relative);
+}
+
 /** tmp + rename, so a crash leaves the old content or the new, never half of each. */
 function writeFileAtomic(target, content) {
   const tmp = `${target}.tmp`;
@@ -65,6 +71,7 @@ async function* walkSidecars(root, options = {}) {
 module.exports = {
   sha256,
   isSidecarName,
+  isInside,
   writeFileAtomic,
   copyFileAtomic,
   makeYielder,

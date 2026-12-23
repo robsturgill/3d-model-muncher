@@ -73,7 +73,7 @@ async function convert() {
     await new Promise((r) => setTimeout(r, 10));
   }
 }
-const undo = () => request(app).post('/api/migration/rollback').send({});
+const undo = () => request(app).post('/api/migration/rollback').send({ confirm: true });
 
 describe('restoring collections an earlier version accepted', () => {
   const legacy = [

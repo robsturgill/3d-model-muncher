@@ -23,7 +23,7 @@ const path = require('path');
 const mediaStore = require('./mediaStore');
 const imageExtractor = require('./imageExtractor');
 const modelIndex = require('./modelIndex');
-const { sha256, writeFileAtomic, copyFileAtomic, makeYielder, walkSidecars } = require('./fsUtils');
+const { sha256, isInside, writeFileAtomic, copyFileAtomic, makeYielder, walkSidecars } = require('./fsUtils');
 
 const RUN_PREFIX = 'pre-migrate-';
 const MAX_LISTED = 100;
@@ -591,7 +591,7 @@ async function rollback({ modelsRoot, backupRoot }) {
       const target = path.resolve(root, relative);
       const snapshot = path.join(run.dir, 'files', relative);
       try {
-        if (!target.startsWith(root + path.sep)) throw new Error('outside the models folder');
+        if (!isInside(root, target)) throw new Error('outside the models folder');
         if (!fs.existsSync(target)) { result.missing.push(relative); continue; }
         const now = readSidecar(target);
         const before = fs.readFileSync(snapshot);

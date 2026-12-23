@@ -25,7 +25,7 @@ const { pipeline } = require('stream/promises');
 const { StringDecoder } = require('string_decoder');
 const collectionStore = require('./collectionStore');
 const mediaStore = require('./mediaStore');
-const { sha256, isSidecarName, writeFileAtomic, makeYielder, walkSidecars } = require('./fsUtils');
+const { sha256, isSidecarName, isInside, writeFileAtomic, makeYielder, walkSidecars } = require('./fsUtils');
 
 const RESTORABLE_MEDIA = /\.(png|jpe?g|gif|webp|bmp|avif|tiff?)$/i;
 
@@ -265,7 +265,7 @@ async function planTargets(files, modelsRoot, strategy, computeMD5) {
   const plan = new Array(files.length);
   const inLibrary = (originalPath) => {
     const target = path.resolve(modelsRoot, String(originalPath));
-    return target.startsWith(modelsRoot + path.sep) && isSidecarName(target) ? target : null;
+    return isInside(modelsRoot, target) && isSidecarName(target) ? target : null;
   };
   const hashes = new Map();
   const hashOf = (file) => {

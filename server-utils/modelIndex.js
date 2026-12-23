@@ -27,7 +27,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { toMediaName } = require('./mediaStore');
+const { toMediaName, MEDIA_DIR_NAME } = require('./mediaStore');
 const { isSidecarName, makeYielder } = require('./fsUtils');
 
 /** How long changes are collected before the cache file is rewritten. */
@@ -187,18 +187,45 @@ function suffixedId(id, munchieJsonPath) {
   return `${id}~${crypto.createHash('md5').update(relative).digest('hex').slice(0, 8)}`;
 }
 
-/** Order in which sidecars sharing an id get to keep it. */
+/**
+ * Order in which sidecars sharing an id get to keep it: first the one that
+ * already has it, so a copy made later cannot take it over.
+ */
 function compareClaim(a, b) {
+  const held = (p) => (entries.get(p)._holdsId ? 0 : 1);
+  if (held(a) !== held(b)) return held(a) - held(b);
   const created = (p) => entries.get(p).created || '\uffff';
   return String(created(a)).localeCompare(String(created(b))) || a.length - b.length || a.localeCompare(b);
+}
+
+/** Which sidecar is listed under each stored id. */
+function currentHolders() {
+  const holders = new Map();
+  for (const [file, entry] of entries) if (entry._holdsId) holders.set(entry._storedId, file);
+  return holders;
+}
+
+/**
+ * Settle clashes after a pass over many sidecars: the order it happened to read
+ * them in decides nothing, only `holders` from before it.
+ */
+function restoreHolders(holders) {
+  for (const entry of entries.values()) entry._holdsId = false;
+  for (const [storedId, file] of holders) {
+    const entry = entries.get(file);
+    if (entry && entry._storedId === storedId) entry._holdsId = true;
+  }
+  for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
 }
 
 /** (Re)assign the listed ids of every sidecar that stores `storedId`. */
 function assignIds(storedId) {
   const paths = Array.from(pathsByStoredId.get(storedId) || []).sort(compareClaim);
+  for (const p of paths) if (pathById.get(entries.get(p).id) === p) pathById.delete(entries.get(p).id);
   paths.forEach((p, position) => {
     const entry = entries.get(p);
     entry.id = position === 0 ? storedId : suffixedId(storedId, p);
+    entry._holdsId = position === 0;
     entry.thumbnailUrl = entry.hasImages
       ? entry._resolvedThumbnailUrl || `/api/model-thumbnail/${encodeURIComponent(entry.id)}`
       : '';
@@ -226,7 +253,10 @@ function replace(key, entry) {
       order = null;
     }
   }
-  if (entry) attach(key, entry);
+  if (entry) {
+    if (previous && previous._holdsId && previous._storedId === entry._storedId) entry._holdsId = true;
+    attach(key, entry);
+  }
   if (previous) assignIds(previous._storedId);
   if (entry && (!previous || previous._storedId !== entry._storedId)) assignIds(entry._storedId);
 }
@@ -308,7 +338,7 @@ function isUnchanged(file, state, stat, modelPresent) {
 
 /**
  * Call `visit` for every sidecar below `directory`, yielding after each one so
- * the caller can hand the event loop back. Hidden directories are skipped.
+ * the caller can hand the event loop back. The picture store is skipped.
  */
 function* walk(directory, visit) {
   let dirents;
@@ -323,8 +353,8 @@ function* walk(directory, visit) {
   for (const dirent of dirents) {
     const fullPath = path.join(directory, dirent.name);
     if (dirent.isDirectory()) {
-      // Skip hidden directories (like .munchie_media)
-      if (!dirent.name.startsWith('.')) yield* walk(fullPath, visit);
+      // Only our own picture store: earlier versions listed other dot folders
+      if (dirent.name !== MEDIA_DIR_NAME) yield* walk(fullPath, visit);
     } else if (isSidecarName(dirent.name)) {
       names = names || new Set(dirents.map((d) => d.name));
       visit(fullPath, modelFileName(names, dirent.name));
@@ -339,7 +369,7 @@ function isSidecarPath(key) {
   if (path.isAbsolute(relative)) return false; // another drive
   const parts = relative.split(path.sep);
   const name = parts.pop();
-  return isSidecarName(name) && !parts.some((part) => part.startsWith('.'));
+  return isSidecarName(name) && !parts.includes(MEDIA_DIR_NAME);
 }
 
 function reset(absoluteModelsPath) {
@@ -352,8 +382,11 @@ function reset(absoluteModelsPath) {
   order = null;
 }
 
-/** Fill the empty index, taking unchanged sidecars from `cached`. */
-function fill(cached) {
+/**
+ * Fill the empty index, taking unchanged sidecars from `cached`. `holders` maps
+ * stored ids to the sidecar listed under them before.
+ */
+function fill(cached, holders = new Map()) {
   const stats = { reused: 0, read: 0, removed: 0 };
   const steps = walk(modelsRoot, (file, modelPresent) => {
     const stat = statOf(file);
@@ -366,13 +399,21 @@ function fill(cached) {
       stats.reused++;
     } else {
       const entry = load(file, stat);
-      if (entry) attach(file, entry);
+      if (entry) {
+        const old = record && record.entry;
+        if (old && old._holdsId && old._storedId === entry._storedId) entry._holdsId = true;
+        attach(file, entry);
+      }
       stats.read++;
     }
   });
   while (!steps.next().done) { /* run to the end */ }
   stats.removed = cached.size;
-  for (const storedId of pathsByStoredId.keys()) assignIds(storedId);
+  // Entries from the cache bring their own claim
+  for (const entry of entries.values()) {
+    if (entry._holdsId && !holders.has(entry._storedId)) holders.set(entry._storedId, entry._munchieJsonPath);
+  }
+  restoreHolders(holders);
   return stats;
 }
 
@@ -486,8 +527,9 @@ async function saveCache() {
  */
 function buildIndex(absoluteModelsPath) {
   const start = Date.now();
+  const holders = entries && path.resolve(absoluteModelsPath) === modelsRoot ? currentHolders() : new Map();
   reset(absoluteModelsPath);
-  fill(new Map());
+  fill(new Map(), holders);
   scheduleSave();
   console.log(`[modelIndex] Index built: ${entries.size} model(s) in ${Date.now() - start}ms`);
 }
@@ -517,6 +559,7 @@ async function sync(absoluteModelsPath, { force = false, yieldNow = makeYielder(
   if (path.resolve(absoluteModelsPath) !== modelsRoot) reset(absoluteModelsPath);
   const stats = { read: 0, removed: 0 };
   const visited = new Set();
+  const holders = currentHolders();
   const steps = walk(modelsRoot, (file, modelPresent) => {
     visited.add(file);
     if (!force && isUnchanged(file, known.get(file), statOf(file), modelPresent)) return;
@@ -530,6 +573,7 @@ async function sync(absoluteModelsPath, { force = false, yieldNow = makeYielder(
     if (refresh(file) === null && !known.has(file)) stats.removed++;
     await yieldNow();
   }
+  if (stats.read || stats.removed) restoreHolders(holders);
   return stats;
 }
 
@@ -543,7 +587,7 @@ function rebuild() {
 }
 
 function toClientEntry(entry) {
-  const { _munchieJsonPath, _storedId, _resolvedThumbnailUrl, ...clientEntry } = entry;
+  const { _munchieJsonPath, _storedId, _holdsId, _resolvedThumbnailUrl, ...clientEntry } = entry;
   return clientEntry;
 }
 

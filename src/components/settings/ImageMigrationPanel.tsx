@@ -149,7 +149,11 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
   });
 
   const undo = () => act('undoing', async () => {
-    const data = await request('/api/migration/rollback', { method: 'POST' });
+    const data = await request('/api/migration/rollback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true }),
+    });
     const notes = [`Put back ${data.restored} metadata file(s).`];
     if (data.changedSince?.length) {
       notes.push(`${data.changedSince.length} had been edited since converting; the edited versions are in data/backups/${data.keptIn}.`);

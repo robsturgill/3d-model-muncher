@@ -217,6 +217,7 @@ function removeUnreferenced(candidates, modelsRoot, otherJsonFiles = []) {
 }
 
 module.exports = {
+  MEDIA_DIR_NAME,
   MEDIA_URL_PREFIX,
   getMediaDir,
   decodeDataUrl,

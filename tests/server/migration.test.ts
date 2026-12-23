@@ -92,7 +92,7 @@ const sidecars = () =>
 
 const dryRun = async () => (await request(app).get('/api/migration/dry-run')).body.report;
 const status = async () => (await request(app).get('/api/migration/status')).body;
-const rollback = () => request(app).post('/api/migration/rollback').send({});
+const rollback = () => request(app).post('/api/migration/rollback').send({ confirm: true });
 
 async function finished() {
   for (let i = 0; i < 2000; i++) {

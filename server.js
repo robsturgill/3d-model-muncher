@@ -304,7 +304,7 @@ function requireStringList(value, label, max, maxEntryLength) {
  * `stored` is for data the app already holds (a backup): earlier versions set no
  * size limits and allowed blank tags and pictures, so those are not refused.
  */
-function checkCollectionFields(input, { stored = false } = {}) {
+function checkCollectionFields(input, { stored = false, previous = [] } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new CollectionValidationError('A collection must be an object');
   if (input.coverModelId !== undefined && input.coverModelId !== null && typeof input.coverModelId !== 'string') {
     throw new CollectionValidationError('coverModelId must be a string');
@@ -312,16 +312,19 @@ function checkCollectionFields(input, { stored = false } = {}) {
   if (input.groups !== undefined && input.groups !== null && !Array.isArray(input.groups)) {
     throw new CollectionValidationError('groups must be an array when provided');
   }
-  const limit = max => (stored ? Infinity : max);
-  const withoutBlanks = list => (stored && Array.isArray(list)
-    ? list.filter(entry => typeof entry !== 'string' || entry.trim() !== '')
-    : list);
+  // What is already held is not held to limits added later
+  const held = key => stored ||
+    previous.some(record => JSON.stringify(record[key] ?? null) === JSON.stringify(input[key] ?? null));
+  const limit = (key, max) => (held(key) ? Infinity : max);
+  const withoutBlanks = key => (held(key) && Array.isArray(input[key])
+    ? input[key].filter(entry => typeof entry !== 'string' || entry.trim() !== '')
+    : input[key]);
   const fields = {
-    name: requireText(input.name, 'Name', limit(MAX_COLLECTION_NAME_LENGTH), { required: true }),
-    description: requireText(input.description, 'description', limit(MAX_COLLECTION_DESCRIPTION_LENGTH)),
-    category: requireText(input.category, 'category', limit(MAX_COLLECTION_NAME_LENGTH)),
-    tags: requireStringList(withoutBlanks(input.tags), 'tags', limit(MAX_COLLECTION_TAGS), limit(MAX_COLLECTION_TAG_LENGTH)),
-    images: requireStringList(withoutBlanks(input.images), 'images', limit(MAX_COLLECTION_IMAGES)),
+    name: requireText(input.name, 'Name', limit('name', MAX_COLLECTION_NAME_LENGTH), { required: true }),
+    description: requireText(input.description, 'description', limit('description', MAX_COLLECTION_DESCRIPTION_LENGTH)),
+    category: requireText(input.category, 'category', limit('category', MAX_COLLECTION_NAME_LENGTH)),
+    tags: requireStringList(withoutBlanks('tags'), 'tags', limit('tags', MAX_COLLECTION_TAGS), limit('tags', MAX_COLLECTION_TAG_LENGTH)),
+    images: requireStringList(withoutBlanks('images'), 'images', limit('images', MAX_COLLECTION_IMAGES)),
   };
   if (input.modelIds !== undefined) fields.modelIds = requireStringList(input.modelIds, 'modelIds', MAX_MODELS_PER_COLLECTION);
   return fields;
@@ -633,9 +636,11 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
     if (id !== undefined && id !== null && typeof id !== 'string') {
       return res.status(400).json({ success: false, error: 'id must be a string' });
     }
-    // Everything is checked before anything is read or written. An empty collection
+    // Everything is checked before anything is written. An empty collection
     // (no models) and an empty group are valid here, in restore and in the UI.
-    const fields = checkCollectionFields(body);
+    const current = id ? loadCollections().find(c => c.id === id) : undefined;
+    // The client holds the view form (picture URLs), the file the stored one
+    const fields = checkCollectionFields(body, { previous: current ? [current, toCollectionView(current)] : [] });
     const { name, description, category, tags, images } = fields;
 
     const now = new Date().toISOString();
@@ -811,6 +816,16 @@ function protectModelFileWrite(targetPath) {
   return targetPath;
 }
 
+// A restore or undo is writing sidecars back. Anything that adds, changes or
+// removes them meanwhile would be silently overwritten, or bring files back.
+function rewritingLibrary() {
+  return ['restore', 'undoing the image conversion'].includes(migration.busy());
+}
+
+function notWhileRewriting(req, res, next) {
+  return rewritingLibrary() ? libraryBusy(res) : next();
+}
+
 /**
  * Delete those media files that no sidecar or collection refers to any more.
  * `keptBy` is the sidecar that replaced the one naming them, which spares a
@@ -819,7 +834,7 @@ function protectModelFileWrite(targetPath) {
 async function removeUnusedMedia(names, keptBy) {
   // A restore or undo is about to write sidecars that may name these pictures:
   // an unused file left behind is harmless, a missing one is not
-  const rewriting = () => ['restore', 'undoing the image conversion'].includes(migration.busy());
+  const rewriting = rewritingLibrary;
   for (const name of mediaStore.mediaReferences(keptBy)) names.delete(name);
   if (names.size === 0 || rewriting()) return;
   const modelsDir = getAbsoluteModelsPath();
@@ -989,7 +1004,7 @@ app.post('/api/save-model', async (req, res) => {
   }
 
   // A restore or undo would silently write over this save
-  if (['restore', 'undoing the image conversion'].includes(migration.busy())) return libraryBusy(res);
+  if (rewritingLibrary()) return libraryBusy(res);
 
   // If filePath is a model file (.stl/.3mf), convert to munchie.json
   if (filePath && /\.stl$/i.test(filePath)) {
@@ -1480,7 +1495,7 @@ app.get('/api/models/meta', (req, res) => {
 });
 
 // API endpoint to trigger model directory scan and JSON generation
-app.post('/api/scan-models', async (req, res) => {
+app.post('/api/scan-models', notWhileRewriting, async (req, res) => {
   try {
     const { fileType = "3mf", stream = false } = req.body; // "3mf" or "stl" only
     const dir = getModelsDirectory();
@@ -1747,7 +1762,7 @@ app.get('/api/load-config', (req, res) => {
 });
 
 // API endpoint to regenerate munchie files for specific models
-app.post('/api/regenerate-munchie-files', async (req, res) => {
+app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) => {
   try {
     const { modelIds, filePaths } = req.body || {};
     if ((!Array.isArray(modelIds) || modelIds.length === 0) && (!Array.isArray(filePaths) || filePaths.length === 0)) {
@@ -1985,7 +2000,7 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
 });
 
 // API endpoint to upload .3mf / .stl files and generate their munchie.json files
-app.post('/api/upload-models', upload.array('files'), async (req, res) => {
+app.post('/api/upload-models', notWhileRewriting, upload.array('files'), async (req, res) => {
   try {
     const files = req.files || [];
     if (!Array.isArray(files) || files.length === 0) return res.status(400).json({ success: false, error: 'No files uploaded' });
@@ -2737,7 +2752,7 @@ app.get('/api/load-model', async (req, res) => {
   }
 });
 
-app.post('/api/delete-models', async (req, res) => {
+app.post('/api/delete-models', notWhileRewriting, async (req, res) => {
   const { files } = req.body; // array of file paths relative to models dir
   if (!Array.isArray(files)) {
     return res.status(400).json({ success: false, error: 'No files provided' });
@@ -2979,7 +2994,7 @@ app.post('/api/gemini-suggest', async (req, res) => {
 
 
 // API endpoint to delete models by ID (deletes specified file types)
-app.delete('/api/models/delete', async (req, res) => {
+app.delete('/api/models/delete', notWhileRewriting, async (req, res) => {
   const { modelIds, fileTypes } = req.body;
   
   if (!Array.isArray(modelIds) || modelIds.length === 0) {
@@ -3039,6 +3054,13 @@ app.delete('/api/models/delete', async (req, res) => {
     }
 
     ensureModelIndex();
+    // Files moved or removed outside the app: look at the disk again first
+    const outdated = modelIds.some(modelId => {
+      const jsonPath = modelIndex.getMunchieJsonPath(modelId);
+      if (!jsonPath) return false;
+      return !fs.existsSync(jsonPath) || !fs.existsSync(path.resolve(modelsDir, modelIndex.get(modelId).filePath));
+    });
+    if (outdated) await syncModelIndex();
 
     // Resolve every id before deleting anything: removing one sidecar can change
     // the listed id of another that shares its stored id.
@@ -3112,6 +3134,8 @@ app.delete('/api/models/delete', async (req, res) => {
       console.log('Files to delete for model:', modelId, filesToDelete);
       const sidecar = indexedJsonPath || filesToDelete.find(f => f.type === 'json')?.path;
 
+      const before = deleted.length + errors.length;
+
       // Delete each file
       for (const fileInfo of filesToDelete) {
         try {
@@ -3128,6 +3152,11 @@ app.delete('/api/models/delete', async (req, res) => {
           console.error(`Error deleting file ${fileInfo.path}:`, err.message);
           errors.push({ modelId, type: fileInfo.type, error: err.message });
         }
+      }
+
+      if (deleted.length + errors.length === before) {
+        errors.push({ modelId, error: 'Nothing was deleted: no file of the requested type was found' });
+        continue;
       }
 
       // Drop it from the index right away if it is no longer listed
@@ -3460,6 +3489,11 @@ app.get('/api/migration/status', (req, res) => {
 
 // Put the converted sidecars back as they were
 app.post('/api/migration/rollback', async (req, res) => {
+  // Undo discards edits made since converting. Requiring a JSON body also makes
+  // a browser ask before another site can send this.
+  if (!req.body || req.body.confirm !== true) {
+    return res.status(400).json({ success: false, error: 'Send { "confirm": true } to undo the conversion' });
+  }
   try {
     const result = await migration.rollback(migrationPaths());
     res.json({ success: result.errors.length === 0, ...result });
