@@ -66,7 +66,7 @@ Older libraries keep pictures as base64 text inside each `munchie.json`, which c
 3. Damaged metadata files are left exactly as they are and listed. The main page shows them too, since those models cannot be listed. Damaged picture data stays inside its file.
 4. If the run is interrupted (restart, power cut, full disk), check the library again and click **Resume Conversion**.
 
-Running it again is safe. Uploads, scans, regenerates and saves write new pictures straight to `.munchie_media/`, whether or not you have converted.
+Running it again is safe. Uploads, scans, regenerates and saves write pictures straight to `.munchie_media/`, whether or not you have converted. **Saving any change to a model (tags, category, notes, a bulk edit) also moves that model's existing pictures there.** Undo does not cover those files, and earlier versions of the app cannot show their pictures, so take a copy of your models folder before upgrading if you may want to go back.
 
 Picture files are named after their content, so models with the same picture share one file. A file is removed only when no model or collection uses it any more.
 
