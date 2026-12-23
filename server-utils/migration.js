@@ -537,10 +537,21 @@ async function start({ modelsRoot, backupRoot, collectionsFile }) {
 
 // --- rollback ---------------------------------------------------------------
 
+/** Whether the sidecar now at this path describes another model file than the snapshot does. */
+function isAnotherModel(model, before) {
+  try {
+    const old = JSON.parse(before.toString('utf8'));
+    return !!(model && model.hash && old.hash && model.hash !== old.hash);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Put the converted sidecars of the newest run back as they were. Pictures stay
  * in .munchie_media/, and a sidecar changed since it was converted is kept in
- * the run directory before being replaced.
+ * the run directory before being replaced. One that now describes another model
+ * file (same name, new model) is left alone.
  */
 async function rollback({ modelsRoot, backupRoot }) {
   const release = claim('undoing the image conversion');
@@ -558,7 +569,7 @@ async function rollback({ modelsRoot, backupRoot }) {
     run.manifest.state = 'rolling-back';
     saveManifest(run);
 
-    const result = { snapshot: run.name, restored: 0, unchanged: 0, missing: [], changedSince: [], errors: [] };
+    const result = { snapshot: run.name, restored: 0, unchanged: 0, missing: [], replaced: [], changedSince: [], errors: [] };
     const keepDir = path.join(run.dir, 'replaced-by-rollback', new Date().toISOString().replace(/[:.]/g, '-'));
     const yieldNow = makeYielder();
     if (modelIndex.getModelsRoot() !== root) modelIndex.buildIndex(root);
@@ -579,6 +590,7 @@ async function rollback({ modelsRoot, backupRoot }) {
           continue;
         }
         if (now.bytes && sha256(now.bytes) !== written) {
+          if (isAnotherModel(now.model, before)) { result.replaced.push(relative); continue; }
           copyFileAtomic(target, path.join(keepDir, relative));
           result.changedSince.push(relative);
         }
@@ -590,9 +602,10 @@ async function rollback({ modelsRoot, backupRoot }) {
       }
     }
 
-    // Left as 'rolling-back' after errors, so the undo can be run again
+    // Left as 'rolling-back' after errors, so the undo can be run again. Files
+    // that were not there (unmounted share, moved folders) can be undone later.
     if (result.errors.length === 0) {
-      run.manifest.state = 'rolled-back';
+      run.manifest.state = result.missing.length > 0 ? 'partly-rolled-back' : 'rolled-back';
       run.manifest.rolledBackAt = new Date().toISOString();
       saveManifest(run);
     }

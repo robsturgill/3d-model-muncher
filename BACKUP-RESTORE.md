@@ -75,6 +75,10 @@ Picture files are named after their content, so models with the same picture sha
 
 - Edits made to those models after converting are removed from the library. Each edited file is first copied to `replaced-by-rollback/` inside that conversion's backup folder.
 - Models deleted since then stay deleted.
+- If a different model file now has the same name, its metadata is left as it is and listed in the result.
+- Metadata files that are not there (an unmounted share, moved folders) are skipped; Undo stays available for when they are back.
+- Saving a model is refused while an undo or a restore is running (HTTP 409).
+- Models uploaded or generated after the conversion are already in the new format and are not converted back.
 - Collections are not rolled back. The saved `collections.json` is in the backup folder if you need it.
 - Pictures stay in `.munchie_media/`.
 - Undo covers one conversion at a time, newest first. Saving a model outside a conversion can also move its pictures out; Undo does not cover that.

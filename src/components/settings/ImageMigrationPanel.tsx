@@ -154,7 +154,8 @@ export function ImageMigrationPanel({ onLibraryChanged }: { onLibraryChanged?: (
     if (data.changedSince?.length) {
       notes.push(`${data.changedSince.length} had been edited since converting; the edited versions are in data/backups/${data.keptIn}.`);
     }
-    if (data.missing?.length) notes.push(`${data.missing.length} no longer exist and were skipped.`);
+    if (data.missing?.length) notes.push(`${data.missing.length} were not found and were skipped. Run Undo again if they come back.`);
+    if (data.replaced?.length) notes.push(`${data.replaced.length} now belong to a different model file and were left as they are.`);
     if (data.errors?.length) notes.push(`${data.errors.length} could not be restored. Run Undo again.`);
     setMessage(notes.join(' '));
     setReport(null);

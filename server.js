@@ -817,11 +817,15 @@ function protectModelFileWrite(targetPath) {
  * library-wide check when nothing was dropped.
  */
 async function removeUnusedMedia(names, keptBy) {
+  // A restore or undo is about to write sidecars that may name these pictures:
+  // an unused file left behind is harmless, a missing one is not
+  const rewriting = () => ['restore', 'undoing the image conversion'].includes(migration.busy());
   for (const name of mediaStore.mediaReferences(keptBy)) names.delete(name);
-  if (names.size === 0) return;
+  if (names.size === 0 || rewriting()) return;
   const modelsDir = getAbsoluteModelsPath();
   // Reads the sidecars in slices first, so the check itself is quick
   await mediaStore.primeReferences(modelsDir, names);
+  if (rewriting()) return;
   // Earlier versions count too, so that restoring one does not lose its pictures
   mediaStore.removeUnreferenced(names, modelsDir,
     [collectionsFilePath, ...collectionStore.backupFiles(collectionsFilePath)]);
@@ -930,6 +934,9 @@ app.post('/api/save-model', async (req, res) => {
     console.log('No filePath or id provided');
     return res.status(400).json({ success: false, error: 'No filePath or id provided' });
   }
+
+  // A restore or undo would silently write over this save
+  if (['restore', 'undoing the image conversion'].includes(migration.busy())) return libraryBusy(res);
 
   // If filePath is a model file (.stl/.3mf), convert to munchie.json
   if (filePath && /\.stl$/i.test(filePath)) {

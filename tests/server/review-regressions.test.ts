@@ -135,3 +135,48 @@ describe('/api/model-thumbnail', () => {
     expect(res.headers['x-content-type-options']).toBe('nosniff');
   });
 });
+
+describe('undoing a conversion', () => {
+  it('leaves a different model that now has the same name alone', async () => {
+    seed('a.stl', { notes: 'old model', parsedImages: [png('old')] });
+    await rebuild();
+    await convert();
+    seed('a.stl', { notes: 'new model', imageVersion: 2 }, 'solid another');
+    const before = fs.readFileSync(sidecarPath('a.stl'), 'utf8');
+    const res = await undo();
+    expect(res.body).toMatchObject({ restored: 0, replaced: ['a-stl-munchie.json'] });
+    expect(fs.readFileSync(sidecarPath('a.stl'), 'utf8')).toBe(before);
+  });
+
+  it('can be run again for files that were not there', async () => {
+    seed('a.stl', { parsedImages: [png('a')] });
+    await rebuild();
+    const original = fs.readFileSync(sidecarPath('a.stl'), 'utf8');
+    await convert();
+    fs.renameSync(sidecarPath('a.stl'), path.join(scratch, 'away.json'));
+    expect((await undo()).body).toMatchObject({ restored: 0, missing: ['a-stl-munchie.json'] });
+    fs.renameSync(path.join(scratch, 'away.json'), sidecarPath('a.stl'));
+    expect((await undo()).body).toMatchObject({ restored: 1 });
+    expect(fs.readFileSync(sidecarPath('a.stl'), 'utf8')).toBe(original);
+  });
+});
+
+describe('while a restore or an undo is rewriting the library', () => {
+  it.each(['restore', 'undoing the image conversion'])('refuses saves and keeps pictures (%s)', async (name) => {
+    seed('a.stl', { parsedImages: [png('a')] });
+    await rebuild();
+    await request(app).post('/api/save-model').send({ filePath: 'a-stl-munchie.json', notes: 'x' });
+    const pictures = media();
+    expect(pictures).toHaveLength(1);
+    const release = migration.acquire(name);
+    try {
+      const save = await request(app).post('/api/save-model').send({ filePath: 'a-stl-munchie.json', notes: 'y' });
+      expect(save.status).toBe(409);
+      expect(readSidecar('a.stl').notes).toBe('x');
+      await request(app).delete('/api/models/delete').send({ modelIds: ['a-stl'] });
+      expect(media()).toEqual(pictures);
+    } finally {
+      release();
+    }
+  });
+});
