@@ -75,6 +75,52 @@ describe('details drawer opened from the lightweight listing', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'View' }));
     await waitFor(() => expect(onModelUpdate).toHaveBeenCalledWith(fromApi));
   });
+  // A list entry has no picture arrays: saving an edit made from one would
+  // delete every picture the model has
+  it('does not allow editing when the full model cannot be loaded, until a retry works', async () => {
+    let status = 503;
+    const full = { ...listed, parsedImages: ['/api/media/abc.png'] };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (input: any) => {
+      if (!String(input).startsWith('/api/load-model')) return json({ success: true, collections: [] });
+      return status === 200 ? json(full) : { ok: false, status, json: async () => ({}) } as any;
+    }));
+    render(drawer(listed));
+
+    expect(await screen.findByText(/Could not load the model details/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();
+
+    status = 200;
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled());
+    expect(screen.queryByText(/Could not load the model details/)).not.toBeInTheDocument();
+  });
+
+  it('does not allow editing while the full model is still loading', () => {
+    vi.stubGlobal('fetch', vi.fn(async (input: any) => (String(input).startsWith('/api/load-model')
+      ? new Promise(() => {})
+      : json({ success: true, collections: [] }))));
+    render(drawer(listed));
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();
+  });
+
+  it('does not allow editing an older full copy when reloading the updated model fails', async () => {
+    let fail = false;
+    const full = { ...listed, parsedImages: [], related_files: ['old.txt'] };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn(async (input: any) => {
+      if (!String(input).startsWith('/api/load-model')) return json({ success: true, collections: [] });
+      if (fail) throw new Error('offline');
+      return json(full);
+    }));
+    const view = render(drawer(listed));
+    await screen.findByText('old.txt');
+
+    fail = true;
+    view.rerender(drawer({ ...listed }));
+    expect(await screen.findByText(/Could not load the model details/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled();
+  });
 });
 
 describe('experimental tab', () => {

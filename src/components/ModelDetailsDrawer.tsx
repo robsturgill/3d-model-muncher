@@ -94,8 +94,11 @@ export function ModelDetailsDrawer({
   // access to all image data, gcode info, etc.
   const [fullModel, setFullModel] = useState<Model | null>(null);
   const [isLoadingFullModel, setIsLoadingFullModel] = useState(false);
+  const [fullModelFailed, setFullModelFailed] = useState(false);
+  const [reloadAttempt, setReloadAttempt] = useState(0);
 
   useEffect(() => {
+    setFullModelFailed(false);
     if (!isOpen || !modelProp) {
       setFullModel(null);
       return;
@@ -113,16 +116,16 @@ export function ModelDetailsDrawer({
     (async () => {
       try {
         const resp = await fetch(`/api/load-model?id=${encodeURIComponent(modelProp.id)}`);
-        if (resp.ok) {
-          const data = await resp.json();
-          // Carry over filePath/modelUrl from the lightweight entry since load-model
-          // may not always include them
-          if (!data.filePath && modelProp.filePath) data.filePath = modelProp.filePath;
-          if (!data.modelUrl && modelProp.modelUrl) data.modelUrl = modelProp.modelUrl;
-          if (!stale) setFullModel(data);
-        }
+        if (!resp.ok) throw new Error(`load-model answered ${resp.status}`);
+        const data = await resp.json();
+        // Carry over filePath/modelUrl from the lightweight entry since load-model
+        // may not always include them
+        if (!data.filePath && modelProp.filePath) data.filePath = modelProp.filePath;
+        if (!data.modelUrl && modelProp.modelUrl) data.modelUrl = modelProp.modelUrl;
+        if (!stale) setFullModel(data);
       } catch (e) {
         console.error('Failed to load full model data:', e);
+        if (!stale) setFullModelFailed(true);
       } finally {
         if (!stale) setIsLoadingFullModel(false);
       }
@@ -130,11 +133,17 @@ export function ModelDetailsDrawer({
     return () => { stale = true; setIsLoadingFullModel(false); };
     // Re-run for a new object, not just a new id: after an update (G-code upload,
     // re-analyze) the earlier full copy is out of date
-  }, [isOpen, modelProp]);
+  }, [isOpen, modelProp, reloadAttempt]);
 
   // The effective model used throughout the drawer — prefers the full model
   // (with images) when available, otherwise falls back to the lightweight prop.
   const model = fullModel && fullModel.id === modelProp?.id ? fullModel : modelProp;
+
+  // A list entry has no picture arrays, and an older full copy may miss newer
+  // pictures. Saving an edit made from either would delete pictures, so editing
+  // waits for the current full model.
+  const canEdit = Array.isArray(modelProp?.parsedImages)
+    || (!!fullModel && fullModel.id === modelProp?.id && !isLoadingFullModel && !fullModelFailed);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -1185,6 +1194,10 @@ export function ModelDetailsDrawer({
 
   // Called by ModelViewer3D when user captures the current canvas as a PNG data URL.
   const handleCapturedImage = (dataUrl: string) => {
+    if (!isEditing && !canEdit) {
+      toast.error('The model details are not loaded yet, so the image was not added');
+      return;
+    }
     // If not editing yet, stash and start editing. Once editedModel is created,
     // a useEffect below will consume pendingCapturedImageRef and insert it.
     pendingCapturedImageRef.current = dataUrl;
@@ -2285,7 +2298,7 @@ export function ModelDetailsDrawer({
                 </>
               ) : (
                 <>
-                  <Button onClick={startEditing} variant="outline" size="sm" className="gap-2">
+                  <Button onClick={startEditing} variant="outline" size="sm" className="gap-2" disabled={!canEdit}>
                     <Edit3 className="h-4 w-4" />
                     Edit
                   </Button>
@@ -2297,6 +2310,12 @@ export function ModelDetailsDrawer({
 
         <ScrollArea className="flex-1 min-h-0" viewportRef={detailsViewportRef}>
           <div className="p-4 space-y-8">
+          {fullModelFailed && (
+            <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/50 p-3 text-sm text-destructive">
+              <span>Could not load the model details. Editing is off until they load.</span>
+              <Button onClick={() => setReloadAttempt(n => n + 1)} variant="outline" size="sm">Retry</Button>
+            </div>
+          )}
           {/* Model file path / URL (readonly, download) - moved above preview */}
           <div className="mb-4">
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
