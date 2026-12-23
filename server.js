@@ -11,6 +11,7 @@ const { ConfigManager } = require('./dist-backend/utils/configManager');
 const modelIndex = require('./server-utils/modelIndex');
 const modelQuery = require('./server-utils/modelQuery');
 const imageExtractor = require('./server-utils/imageExtractor');
+const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
 const backupStore = require('./server-utils/backup');
@@ -258,31 +259,18 @@ function toCollectionView(collection) {
   };
 }
 
-function loadCollections() {
-  try {
-    if (!fs.existsSync(collectionsFilePath)) return [];
-    const raw = fs.readFileSync(collectionsFilePath, 'utf8');
-    if (!raw || raw.trim() === '') return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.collections) ? parsed.collections : []);
-  } catch (e) {
-    console.warn('Failed to load collections.json:', e);
-    return [];
-  }
-}
+// Throws CollectionsUnreadable rather than answering "none" for a damaged file
+const loadCollections = () => collectionStore.read(collectionsFilePath);
 
-function saveCollections(collections) {
-  try {
-    const dataDir = path.join(process.cwd(), 'data');
-    if (!fs.existsSync(dataDir)) fs.mkdirSync(dataDir, { recursive: true });
-    const tmp = collectionsFilePath + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(collections, null, 2), 'utf8');
-    fs.renameSync(tmp, collectionsFilePath);
-    return true;
-  } catch (e) {
-    console.error('Failed to save collections.json:', e);
-    return false;
+// Keeps the previous version as .bak and refuses to write over a damaged file
+const saveCollections = (collections) => collectionStore.write(collectionsFilePath, collections);
+
+function sendCollectionsError(res, error, fallback) {
+  if (error instanceof collectionStore.CollectionsUnreadable) {
+    console.error('[collections]', error.message);
+    return res.status(500).json({ success: false, code: 'collections_unreadable', error: error.message });
   }
+  return res.status(500).json({ success: false, error: fallback });
 }
 
 function collectionMemberIds(collectionId) {
@@ -351,7 +339,18 @@ async function hideCollectionMembers(modelIds) {
 }
 
 // Drop deleted models from every collection: membership, groups and cover.
+// Returns why it could not, so that a delete still succeeds and can say so.
 function pruneModelsFromCollections(modelIds) {
+  try {
+    pruneCollections(modelIds);
+    return null;
+  } catch (e) {
+    console.error('[collections] Could not remove deleted models:', e.message);
+    return e.message;
+  }
+}
+
+function pruneCollections(modelIds) {
   const gone = new Set(modelIds);
   if (gone.size === 0) return;
   const has = list => Array.isArray(list) && list.some(id => gone.has(id));
@@ -434,7 +433,7 @@ app.get('/api/collections', (req, res) => {
     const cols = loadCollections();
     res.json({ success: true, collections: cols.map(toCollectionView) });
   } catch (e) {
-    res.status(500).json({ success: false, error: 'Failed to load collections' });
+    sendCollectionsError(res, e, 'Failed to load collections');
   }
 });
 
@@ -461,7 +460,7 @@ app.get('/api/collections/cover-models', (req, res) => {
     res.json({ success: true, models: Array.from(wanted.values()) });
   } catch (e) {
     console.error('/api/collections/cover-models error:', e);
-    res.status(500).json({ success: false, error: 'Failed to load collection covers' });
+    sendCollectionsError(res, e, 'Failed to load collection covers');
   }
 });
 
@@ -503,7 +502,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       if (Array.isArray(tags)) updated.tags = Array.from(new Set(tags.filter(t => typeof t === 'string')));
       if (Array.isArray(images)) updated.images = images.filter(s => typeof s === 'string');
       cols[idx] = updated;
-      if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collection' });
+      saveCollections(cols);
       // Hide any newly added models (those present in updated.modelIds but not in prev.modelIds)
       try {
         const before = new Set(Array.isArray(prev.modelIds) ? prev.modelIds : []);
@@ -519,7 +518,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       const normalizedGroups = normalizeCollectionGroups(groups, normalizedIds);
       const newCol = { id: makeId(), name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags: Array.isArray(tags) ? Array.from(new Set(tags.filter(t => typeof t === 'string'))) : [], images: Array.isArray(images) ? images.filter(s => typeof s === 'string') : [], created: now, lastModified: now };
       cols.push(newCol);
-      if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collection' });
+      saveCollections(cols);
       // Newly created collection: mark included models as hidden in their munchie files
       try {
         unresolvedModelIds = await hideCollectionMembers(normalizedIds);
@@ -540,7 +539,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       return res.status(400).json({ success: false, error: e.message });
     }
     console.error('/api/collections error:', e);
-    res.status(500).json({ success: false, error: 'Server error' });
+    sendCollectionsError(res, e, 'Failed to save collection');
   }
 }));
 
@@ -552,12 +551,12 @@ app.delete('/api/collections/:id', oneAtATime(async (req, res) => {
     const idx = cols.findIndex(c => c.id === id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Not found' });
     const removed = cols.splice(idx, 1)[0];
-    if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collections' });
+    saveCollections(cols);
     // After deletion, some models may no longer belong to any collection; unhide them
     await reconcileHiddenFlags();
     res.json({ success: true, deleted: removed });
   } catch (e) {
-    res.status(500).json({ success: false, error: 'Server error' });
+    sendCollectionsError(res, e, 'Failed to delete collection');
   }
 }));
 
@@ -663,7 +662,9 @@ async function removeUnusedMedia(names, keptBy) {
   const modelsDir = getAbsoluteModelsPath();
   // Reads the sidecars in slices first, so the check itself is quick
   await mediaStore.primeReferences(modelsDir, names);
-  mediaStore.removeUnreferenced(names, modelsDir, [collectionsFilePath]);
+  // Earlier versions count too, so that restoring one does not lose its pictures
+  mediaStore.removeUnreferenced(names, modelsDir,
+    [collectionsFilePath, ...collectionStore.backupFiles(collectionsFilePath)]);
 }
 
 /** Media files named by a sidecar, to check once it has been changed or removed. */
@@ -2556,15 +2557,16 @@ app.post('/api/delete-models', async (req, res) => {
       errors.push({ file, error: err.message });
     }
   });
+  let collectionsWarning = null;
   if (deleted.length > 0) {
     const gone = [];
     for (const [jsonPath, id] of affected) {
       if (modelIndex.refresh(jsonPath) === null && id) gone.push(id);
     }
-    pruneModelsFromCollections(gone);
+    collectionsWarning = pruneModelsFromCollections(gone);
     await removeUnusedMedia(removedMedia);
   }
-  res.json({ success: errors.length === 0, deleted, errors });
+  res.json({ success: errors.length === 0, deleted, errors, ...(collectionsWarning ? { collectionsWarning } : {}) });
 });
 
 // API endpoint to verify a related file path (used by frontend Verify button)
@@ -2918,7 +2920,7 @@ app.delete('/api/models/delete', async (req, res) => {
     }
 
     // ... and from collections
-    pruneModelsFromCollections(gone);
+    const collectionsWarning = pruneModelsFromCollections(gone);
     await removeUnusedMedia(removedMedia);
 
   console.log(`Deletion summary: ${deleted.length} files deleted, ${errors.length} errors`);
@@ -2929,6 +2931,7 @@ app.delete('/api/models/delete', async (req, res) => {
       success: errors.length === 0, 
       deleted, 
       errors,
+      ...(collectionsWarning ? { collectionsWarning } : {}),
       summary: `Deleted ${deleted.length} files for ${modelIds.length} models`
     });
     
@@ -2994,9 +2997,10 @@ function restoreCollections(incoming, strategy, errors) {
       }
       next = [...new Set(next.concat(Array.from(byId.values()).filter(Boolean)))];
     }
-    if (saveCollections(next)) counts.restored = next.length;
-    else counts.skipped = incoming.length;
+    saveCollections(next);
+    counts.restored = next.length;
   } catch (e) {
+    counts.skipped = incoming.length;
     console.warn('Failed to restore collections from backup:', e && e.message ? e.message : e);
     errors.push({ originalPath: 'collections.json', error: 'Failed to restore collections: ' + (e && e.message ? e.message : e) });
   }

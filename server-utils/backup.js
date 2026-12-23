@@ -23,6 +23,7 @@ const zlib = require('zlib');
 const { Readable } = require('stream');
 const { pipeline } = require('stream/promises');
 const { StringDecoder } = require('string_decoder');
+const collectionStore = require('./collectionStore');
 const mediaStore = require('./mediaStore');
 const { sha256, isSidecarName, writeFileAtomic, makeYielder, walkSidecars } = require('./fsUtils');
 
@@ -43,12 +44,9 @@ function imageNames(record) {
     .filter(Boolean);
 }
 
+/** undefined without a file; throws for a damaged one, so it is reported rather than backed up as empty. */
 function parseCollections(collectionsFile) {
-  if (!fs.existsSync(collectionsFile)) return undefined;
-  const raw = fs.readFileSync(collectionsFile, 'utf8');
-  if (!raw.trim()) return [];
-  const parsed = JSON.parse(raw);
-  return Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.collections) ? parsed.collections : []);
+  return fs.existsSync(collectionsFile) ? collectionStore.read(collectionsFile) : undefined;
 }
 
 // --- backup -----------------------------------------------------------------

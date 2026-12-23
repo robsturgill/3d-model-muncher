@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { useEffect, useRef, useState } from 'react';
 import { Plus, List } from 'lucide-react';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from './ui/sheet';
@@ -145,6 +146,7 @@ export default function CollectionEditDrawer({ open, onOpenChange, collection, c
         onOpenChange(false);
     } catch (e) {
       console.error('Failed to save collection:', e);
+      toast.error(e instanceof Error ? e.message : 'Failed to save collection');
     } finally {
       setIsSaving(false);
     }
@@ -181,6 +183,7 @@ export default function CollectionEditDrawer({ open, onOpenChange, collection, c
       onOpenChange(false);
     } catch (err) {
       console.error('Failed to remove models from collection:', err);
+      toast.error(err instanceof Error ? err.message : 'Failed to remove models from collection');
     } finally {
       setIsRemoving(false);
     }

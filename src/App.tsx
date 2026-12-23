@@ -104,6 +104,8 @@ function AppContent() {
   // Collections state
   const [collections, setCollections] = useState<Collection[]>([]);
   const [activeCollection, setActiveCollection] = useState<Collection | null>(null);
+  // Why the server could not read collections.json, if it could not
+  const [collectionsError, setCollectionsError] = useState<string | null>(null);
   // Track where to return when leaving a collection view
   const [collectionReturnView, setCollectionReturnView] = useState<ViewType>('models');
   // Track last applied filters so we can reapply when navigating back from a collection or after refresh
@@ -301,10 +303,9 @@ function AppContent() {
         // Load collections list
         try {
           const colResp = await fetch('/api/collections');
-          if (colResp.ok) {
-            const data = await colResp.json();
-            if (data && data.success && Array.isArray(data.collections)) setCollections(data.collections);
-          }
+          const data = await colResp.json();
+          if (colResp.ok && data?.success && Array.isArray(data.collections)) setCollections(data.collections);
+          else setCollectionsError(data?.error || 'Failed to load collections');
         } catch (e) { /* ignore */ }
       } catch (error) {
         console.error('Failed to load configuration:', error);
@@ -905,15 +906,16 @@ function AppContent() {
   const refreshCollections = async () => {
     try {
       const r = await fetch('/api/collections');
-      if (r.ok) {
-        const data = await r.json();
-        if (data && data.success && Array.isArray(data.collections)) {
-          setCollections(data.collections);
-          // Keep activeCollection in sync with latest modelIds
-          setActiveCollection(active => active
-            ? data.collections.find((c: any) => c.id === active.id) ?? active
-            : active);
-        }
+      const data = await r.json();
+      if (r.ok && data?.success && Array.isArray(data.collections)) {
+        setCollectionsError(null);
+        setCollections(data.collections);
+        // Keep activeCollection in sync with latest modelIds
+        setActiveCollection(active => active
+          ? data.collections.find((c: any) => c.id === active.id) ?? active
+          : active);
+      } else {
+        setCollectionsError(data?.error || 'Failed to load collections');
       }
       // Also refresh models so any hidden flags updated by collection creation are reflected in UI
       return await reloadLibrary();
@@ -1214,6 +1216,11 @@ function AppContent() {
             </div>
           )}
           {currentView === 'models' && <ModelErrorsBanner models={pageList.data} />}
+          {collectionsError && (
+            <div role="alert" data-testid="collections-error" className="mx-4 mt-4 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm">
+              {collectionsError}
+            </div>
+          )}
           {currentView === 'models' ? (
             <ModelGrid
               models={pageModels}

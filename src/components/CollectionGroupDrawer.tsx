@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { useEffect, useMemo, useState } from 'react';
 import { List, Plus } from 'lucide-react';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet';
@@ -133,6 +134,7 @@ export default function CollectionGroupDrawer({
       onOpenChange(false);
     } catch (error) {
       console.error('Failed to save collection group:', error);
+      toast.error(error instanceof Error ? error.message : 'Failed to save collection group');
     } finally {
       setIsSaving(false);
     }
@@ -166,6 +168,7 @@ export default function CollectionGroupDrawer({
       onOpenChange(false);
     } catch (error) {
       console.error('Failed to remove models from collection:', error);
+      toast.error(error instanceof Error ? error.message : 'Failed to remove models from collection');
     } finally {
       setIsRemoving(false);
     }
