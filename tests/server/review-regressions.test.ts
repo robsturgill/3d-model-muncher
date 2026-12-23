@@ -118,3 +118,20 @@ it('keeps the original when two backup entries restore to the same file', async 
   const kept = path.join(backups, res.body.previousVersions, 'files', 'a-stl-munchie.json');
   expect(JSON.parse(fs.readFileSync(kept, 'utf8')).name).toBe('original');
 });
+
+describe('/api/model-thumbnail', () => {
+  it.each(['text/html', 'image/svg+xml'])('never serves an inline %s document', async (type) => {
+    seed('a.stl', { parsedImages: [`data:${type};base64,${Buffer.from('<script>1</script>').toString('base64')}`] });
+    await rebuild();
+    expect((await request(app).get('/api/model-thumbnail/a-stl')).status).toBe(404);
+  });
+
+  it('serves an inline raster picture without content sniffing', async () => {
+    seed('a.stl', { parsedImages: [png('a')] });
+    await rebuild();
+    const res = await request(app).get('/api/model-thumbnail/a-stl');
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toBe('image/png');
+    expect(res.headers['x-content-type-options']).toBe('nosniff');
+  });
+});

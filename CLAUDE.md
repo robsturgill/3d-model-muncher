@@ -169,9 +169,11 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
   - `ids` and `filePath` are repeatable (`?ids=a&ids=b`) and return only those models, hidden or not. Very large sets can exceed the URL length limit.
 - `GET /api/collections/cover-models` — the models whose thumbnails collection covers show (chosen cover plus the first four members with a picture).
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
-- `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline base64 and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
+- `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline raster images (never HTML or SVG) and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
 - `GET /api/migration/dry-run`, `POST /api/migration/start` (`{ confirm: true }`, 202), `GET /api/migration/status`, `POST /api/migration/rollback` — see `migration.js`. Start and rollback answer 409 while another such operation or a restore runs, as does backup.
+- While a restore or a migration rollback runs, `POST /api/save-model` answers 409 and unused pictures are not cleaned up.
+- **The listing is lightweight** (`thumbnailUrl`, no picture data). A view that needs pictures or `userDefined` must fetch `/api/load-model`, not the raw sidecar under `/models/`, and must not keep an older copy after the model changes.
 - `GET /api/model-errors` — sidecars that exist but are damaged, so not in `/api/models`. Shown in a banner above the grid.
 - `POST /api/rebuild-index` — forces a full rescan and index rebuild without a server restart.
 

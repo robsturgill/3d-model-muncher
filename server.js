@@ -3325,9 +3325,12 @@ app.get('/api/model-thumbnail/:id', (req, res) => {
 
     if (thumbData.startsWith('data:')) {
       // v1: inline base64 data URL
-      const match = thumbData.match(/^data:([^;]+);base64,(.+)$/s);
+      // Raster pictures only: the type comes from the file, and anything a
+      // browser could run (HTML, SVG) must never be served from this origin
+      const match = thumbData.match(/^data:(image\/(?:png|jpe?g|gif|webp|bmp|avif));base64,(.+)$/is);
       if (!match) return res.status(404).end();
-      res.set('Content-Type', match[1]);
+      res.set('Content-Type', match[1].toLowerCase());
+      res.set('X-Content-Type-Options', 'nosniff');
       res.set('Cache-Control', 'public, max-age=86400');
       res.send(Buffer.from(match[2], 'base64'));
     } else {
