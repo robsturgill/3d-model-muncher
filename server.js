@@ -841,6 +841,59 @@ function mediaOf(munchieJsonPath) {
 }
 
 /** Write a freshly generated sidecar in the v2 format. */
+// A sidecar about to be rewritten. A missing or empty one holds nothing; one
+// that cannot be parsed may hold the user's only copy, so it is left alone.
+function readSidecarForRewrite(jsonPath) {
+  if (!jsonPath || !fs.existsSync(jsonPath)) return {};
+  const raw = fs.readFileSync(jsonPath, 'utf8');
+  if (!raw.trim()) return {};
+  try {
+    const data = JSON.parse(raw);
+    if (data && typeof data === 'object' && !Array.isArray(data)) return data;
+  } catch { /* reported below */ }
+  const error = new Error(`${path.basename(jsonPath)} is damaged, so it was left as it is. Repair or remove it first.`);
+  error.code = 'DAMAGED_SIDECAR';
+  throw error;
+}
+
+// What the user wrote or set in `current`, laid over freshly parsed metadata
+function keepUserFields(parsed, current) {
+  const kept = {
+    ...parsed,
+    tags: current.tags || [],
+    isPrinted: current.isPrinted || false,
+    printTime: current.printTime || '',
+    filamentUsed: current.filamentUsed || '',
+    category: current.category || '',
+    notes: current.notes || '',
+    license: current.license || '',
+    hidden: current.hidden || false,
+    source: current.source || '',
+    price: current.price || 0,
+    related_files: Array.isArray(current.related_files) ? current.related_files : [],
+    userDefined: current.userDefined && typeof current.userDefined === 'object' ? current.userDefined : {}
+  };
+  // These may come from the model file, but what the sidecar has wins
+  for (const key of ['name', 'designer', 'gcodeData', 'created']) {
+    if (current[key]) kept[key] = current[key];
+  }
+  return kept;
+}
+
+// Another model file sharing this name, apart from the extension's case,
+// owns the same sidecar
+function sidecarOwnerExists(targetPath) {
+  const { dir, name, ext } = path.parse(targetPath);
+  return fs.readdirSync(dir).some((entry) => {
+    const other = path.parse(entry);
+    return other.name === name && other.ext.toLowerCase() === ext.toLowerCase();
+  });
+}
+
+function sidecarPathFor(modelFilePath) {
+  return modelFilePath.replace(/\.3mf$/i, '-munchie.json').replace(/\.stl$/i, '-stl-munchie.json');
+}
+
 function writeNewSidecar(jsonPath, metadata) {
   imageExtractor.externalizeImages(metadata, getAbsoluteModelsPath());
   metadata.imageVersion = 2;
@@ -1017,17 +1070,12 @@ app.post('/api/save-model', async (req, res) => {
     }
     
     // Load existing model JSON (be defensive against corrupt or partial files)
-    let existing = {};
-    if (fs.existsSync(absoluteFilePath)) {
-      try {
-        const raw = fs.readFileSync(absoluteFilePath, 'utf-8');
-        existing = raw ? JSON.parse(raw) : {};
-      } catch (parseErr) {
-        console.error('Failed to parse existing model JSON at path:', absoluteFilePath, parseErr);
-        // If file is corrupted or partially written, continue with an empty object so we can
-        // overwrite with a clean, valid JSON. Do NOT hard-fail here to avoid blocking UI actions.
-        existing = {};
-      }
+    let existing;
+    try {
+      existing = readSidecarForRewrite(absoluteFilePath);
+    } catch (e) {
+      if (e.code !== 'DAMAGED_SIDECAR') throw e;
+      return res.status(409).json({ success: false, error: e.message });
     }
 
     // Migration: if an existing file accidentally contains a top-level `changes` object
@@ -1775,32 +1823,14 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
           return { error: 'Unsupported file type' };
         }
 
-        // Backup user-managed fields from existing JSON if present
-        let currentData = {};
-        if (jsonPath && fs.existsSync(jsonPath)) {
-          try { currentData = JSON.parse(fs.readFileSync(jsonPath, 'utf8')); } catch (e) { /* ignore */ }
-        }
-        const userDataBackup = {
-          tags: currentData.tags || [],
-          isPrinted: currentData.isPrinted || false,
-          printTime: currentData.printTime || "",
-          filamentUsed: currentData.filamentUsed || "",
-          category: currentData.category || "",
-          notes: currentData.notes || "",
-          license: currentData.license || "",
-          hidden: currentData.hidden || false,
-          source: currentData.source || "",
-          price: currentData.price || 0,
-          related_files: Array.isArray(currentData.related_files) ? currentData.related_files : [],
-          userDefined: currentData.userDefined && typeof currentData.userDefined === 'object' ? currentData.userDefined : {}
-        };
+        const currentData = readSidecarForRewrite(jsonPath);
 
         // Preserve STL printSettings (user-managed) but let 3MF refresh them from parsed metadata
         // Keep the id the model already has: collections refer to it
         const stableId = currentData.id
           ? modelIndex.resolveId(jsonPath, currentData.id)
           : modelIndex.idForNewModel(idForModel, jsonPath);
-        let mergedMetadata = { ...newMetadata, ...userDataBackup, id: stableId, hash };
+        let mergedMetadata = { ...keepUserFields(newMetadata, currentData), id: stableId, hash };
         try {
           const lower = String(modelFilePath).toLowerCase();
           if (lower.endsWith('.stl')) {
@@ -2016,8 +2046,19 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
 
         let targetPath = path.join(destDir, base);
-        // avoid collisions by appending timestamp when necessary
-        if (fs.existsSync(targetPath)) {
+        // avoid collisions by appending timestamp when necessary. A sidecar
+        // left by a removed model file is taken over, unless it is damaged.
+        let leftover = {};
+        let taken = fs.existsSync(targetPath) || sidecarOwnerExists(targetPath);
+        if (!taken) {
+          try {
+            leftover = readSidecarForRewrite(sidecarPathFor(targetPath));
+          } catch (e) {
+            if (e.code !== 'DAMAGED_SIDECAR') throw e;
+            taken = true;
+          }
+        }
+        if (taken) {
           const name = base.replace(/(\.[^.]+)$/, '');
           const ext = path.extname(base);
           const ts = Date.now();
@@ -2035,6 +2076,7 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
         // If targetPath was created between our earlier exists check and now,
         // avoid overwriting: choose a new name with a timestamp/random suffix.
         if (fs.existsSync(targetPath)) {
+          leftover = {};
           const name = base.replace(/(\.[^.]+)$/, '');
           const ext = path.extname(base);
           const ts = Date.now();
@@ -2059,8 +2101,9 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
 
           const jsonPath = path.join(modelsDir, jsonRel);
           // The file name, unless a model elsewhere already uses it as its id
-          const derivedId = modelIndex.idForNewModel(
-            path.basename(rel).replace(/\.3mf$/i, '').replace(/\.stl$/i, ''), jsonPath);
+          const derivedId = leftover.id
+            ? modelIndex.resolveId(jsonPath, leftover.id)
+            : modelIndex.idForNewModel(path.basename(rel).replace(/\.3mf$/i, '').replace(/\.stl$/i, ''), jsonPath);
 
           const fileBuf = fs.readFileSync(modelFilePath);
           const hash = computeMD5(fileBuf);
@@ -2071,7 +2114,11 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
             newMetadata = await parseSTL(modelFilePath, derivedId, hash);
           }
 
-          const mergedMetadata = { ...newMetadata, id: derivedId, hash };
+          const mergedMetadata = {
+            ...(Object.keys(leftover).length ? keepUserFields(newMetadata, leftover) : newMetadata),
+            id: derivedId,
+            hash
+          };
           // Ensure created/lastModified timestamps for newly uploaded file
           try {
             const now = new Date().toISOString();
