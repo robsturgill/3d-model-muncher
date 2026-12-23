@@ -161,15 +161,25 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 
 ### API Endpoints of Note
 
-- `GET /api/models` — returns lightweight index entries (no image blobs). Optional server-side filtering/sorting: `search`, `category`, `printStatus`, `license`, `fileType`, `tags`, `showHidden`, `showMissingImages`, `sort`, `ids`. With `page` / `pageSize` > 0 the response is `{ models, total, page, pageSize, totalPages }`; with `pageSize=0` or no `pageSize` it is a flat array.
-  - **Hidden models are included by default**; `showHidden=false` leaves them out. Do not make exclusion the default: collection members are hidden, and the client filters them itself so that "Show Hidden", collection views and covers work.
-  - `ids` is repeatable (`?ids=a&ids=b`) and returns only those models, hidden or not. Very large sets can exceed the URL length limit.
+- `GET /api/models` — returns lightweight index entries (no image blobs). Optional server-side filtering/sorting (`server-utils/modelQuery.js`): `search`, `category`, `printStatus`, `license`, `fileType`, `tag` (repeatable) or `tags` (comma-separated), `showHidden`, `showMissingImages`, `collectionId`, `sort`, `ids`, `filePath`. With `page` / `pageSize` > 0 the response is `{ models, total, page, pageSize, totalPages, previous }` (`previous` is the model just before the page in sort order); with `pageSize=0` or no `pageSize` it is a flat array.
+  - **Hidden models are included by default**; `showHidden=false` leaves them out. Do not make exclusion the default: collection members are hidden, and collection views and covers need them.
+  - `ids` and `filePath` are repeatable (`?ids=a&ids=b`) and return only those models, hidden or not. Very large sets can exceed the URL length limit.
+- `GET /api/collections/cover-models` — the models whose thumbnails collection covers show (chosen cover plus the first four members with a picture).
 - `GET /api/load-model?id=<id>` — returns full munchie.json (including image data) for the detail drawer. For v2 models the image fields contain filenames; `translateV2ToUrls()` is applied so the client receives `/api/media/` URLs.
 - `GET /api/model-thumbnail/:id` — on-demand thumbnail. Handles inline base64 and files in `.munchie_media/`. The grid only calls it when the thumbnail is not a file.
 - `GET /api/media/:filename` — serves binary image files from `.munchie_media/` with 24h browser caching.
 - `GET /api/migration/dry-run`, `POST /api/migration/start` (`{ confirm: true }`, 202), `GET /api/migration/status`, `POST /api/migration/rollback` — see `migration.js`. Start and rollback answer 409 while another such operation or a restore runs, as does backup.
 - `GET /api/model-errors` — sidecars that exist but are damaged, so not in `/api/models`. Shown in a banner above the grid.
 - `POST /api/rebuild-index` — forces a full rescan and index rebuild without a server restart.
+
+### Library Paging (UI)
+
+- **The library grid never loads the whole library.** `App.tsx` turns the sidebar filters into a `GET /api/models` URL (`src/utils/modelQuery.ts`, 60 per page) and loads it with `useJson` (`src/utils/useJson.ts`). Filtering and sorting happen on the server, so **a new sidebar filter needs a parameter in `server-utils/modelQuery.js`**, and the same rule in `filterUtils.ts`.
+- Filtering in the browser (`filterUtils.ts`) remains in two places only: collection views, which load all members of one collection (groups need them together, unpaged), and dropping selected models that a new filter excludes.
+- Whole-library requests (`pageSize=0`) are made only by: Settings (tag, category and integrity tools work on every model), "Select all N matching models", and Bulk Edit when the selection reaches beyond the page on screen.
+- "Select all" takes the current page; the other pages are added only by the explicit button. The selection survives page changes. Shift-click selects a range within a page.
+- Collection cards are merged in by the browser: on every page when unsorted, otherwise on the page where they sort (`collectionsOnPage`, which must order like `sortModels` on the server).
+- After changing models, patch what is loaded (`patchModels`) or call `reloadLibrary()`. Neither remounts the grid, so page and scroll position are kept.
 
 ### Settings Architecture
 

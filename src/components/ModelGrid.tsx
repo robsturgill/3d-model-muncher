@@ -1,4 +1,4 @@
-import { useMemo, useState, useCallback } from "react";
+import { useMemo, useState, useCallback, useRef } from "react";
 import { Model } from "../types/model";
 import { AppConfig } from "../types/config";
 import type { Collection } from "../types/collection";
@@ -11,7 +11,7 @@ import { Button } from "./ui/button";
 import { Slider } from "./ui/slider";
 import { LayoutGrid, List, Sliders, ChevronLeft, ChevronRight } from "lucide-react";
 import CollectionEditDrawer from "./CollectionEditDrawer";
-import { SortKey, getModelTimestamp, getCollectionTimestamp } from "../utils/sortUtils";
+import { SortKey, compareBySort } from "../utils/sortUtils";
 import { SelectionModeControls } from "./SelectionModeControls";
 import { ModelListRow } from "./ModelListRow";
 
@@ -39,6 +39,12 @@ interface ModelGridProps {
   currentPage?: number;
   pageSize?: number;
   onPageChange?: (page: number) => void;
+  // Set when the server pages the library: `models` is then one page, already
+  // filtered and sorted, out of this many matches
+  totalCount?: number;
+  isLoading?: boolean;
+  // Selects every match, on all pages
+  onSelectAllMatching?: () => void;
 }
 
 type ViewMode = 'grid' | 'list';
@@ -84,7 +90,12 @@ export function ModelGrid({
   currentPage = 1,
   pageSize = 50,
   onPageChange,
+  totalCount,
+  isLoading = false,
+  onSelectAllMatching,
 }: ModelGridProps) {
+  const isServerPaged = totalCount !== undefined;
+  const contentRef = useRef<HTMLDivElement>(null);
   // Prefer the provided app config (passed from App) so changes propagate immediately.
   // Fall back to loading from ConfigManager for standalone usage.
   const config = providedConfig ?? ConfigManager.loadConfig();
@@ -184,54 +195,34 @@ export function ModelGrid({
       ...collections.filter(Boolean).map(c => ({ kind: 'collection', data: c } as Item)),
       ...models.map(m => ({ kind: 'model', data: m } as Item)),
     ];
-    const getName = (it: Item) => (it.kind === 'collection' ? it.data.name : it.data.name) || '';
-    const getTime = (it: Item) => it.kind === 'collection' ? getCollectionTimestamp(it.data) : getModelTimestamp(it.data);
-    items.sort((a, b) => {
-      switch (sortBy) {
-        case 'name_asc':
-          return getName(a).localeCompare(getName(b));
-        case 'name_desc':
-          return getName(b).localeCompare(getName(a));
-        case 'modified_asc': {
-          const ta = getTime(a), tb = getTime(b);
-          if (ta !== tb) return ta - tb;
-          return getName(a).localeCompare(getName(b));
-        }
-        case 'modified_desc': {
-          const ta = getTime(a), tb = getTime(b);
-          if (ta !== tb) return tb - ta;
-          return getName(a).localeCompare(getName(b));
-        }
-        default:
-          return 0;
-      }
-    });
+    items.sort((a, b) => compareBySort(a.data, b.data, sortBy));
     return items;
   }, [collections, models, sortBy]);
 
   // --- Pagination ---
-  const totalModels = models.length;
+  const totalModels = totalCount ?? models.length;
   const totalPages = pageSize > 0 ? Math.ceil(totalModels / pageSize) : 1;
   const safePage = Math.max(1, Math.min(currentPage, totalPages || 1));
 
   // Paginate models: slice to current page
   const paginatedModels = useMemo(() => {
-    if (pageSize <= 0 || totalModels === 0) return models;
+    if (isServerPaged || pageSize <= 0 || totalModels === 0) return models;
     const start = (safePage - 1) * pageSize;
     return models.slice(start, start + pageSize);
-  }, [models, safePage, pageSize, totalModels]);
+  }, [models, safePage, pageSize, totalModels, isServerPaged]);
 
   // Also paginate unifiedItems if sorting is active
   const paginatedUnifiedItems = useMemo(() => {
-    if (!unifiedItems || pageSize <= 0) return unifiedItems;
+    if (isServerPaged || !unifiedItems || pageSize <= 0) return unifiedItems;
     const start = (safePage - 1) * pageSize;
     return unifiedItems.slice(start, start + pageSize);
-  }, [unifiedItems, safePage, pageSize]);
+  }, [unifiedItems, safePage, pageSize, isServerPaged]);
 
   const handlePageChange = useCallback((page: number) => {
     onPageChange?.(page);
     // Scroll to top of the grid
-    const scrollArea = document.querySelector('[data-radix-scroll-area-viewport]');
+    // This grid's own viewport: the sidebar has a scroll area too
+    const scrollArea = contentRef.current?.closest('[data-radix-scroll-area-viewport]');
     if (scrollArea) scrollArea.scrollTop = 0;
   }, [onPageChange]);
 
@@ -315,8 +306,18 @@ export function ModelGrid({
       
       {/* Scrollable content */}
       <ScrollArea className="flex-1 min-h-0">
-        <div className="p-4 lg:p-6 pb-8 lg:pb-12">
-          {(models.length === 0 && collections.length === 0) ? (
+        <div ref={contentRef} className="p-4 lg:p-6 pb-8 lg:pb-12">
+          {isSelectionMode && onSelectAllMatching && totalPages > 1 && (
+            <div className="flex flex-wrap items-center gap-2 mb-4 text-sm text-muted-foreground">
+              <span>Selection is kept across pages.</span>
+              <Button variant="outline" size="sm" onClick={onSelectAllMatching}>
+                Select all {totalModels} matching models
+              </Button>
+            </div>
+          )}
+          {isLoading && models.length === 0 ? (
+            <div className="py-16 text-center text-muted-foreground text-sm">Loading models…</div>
+          ) : (models.length === 0 && collections.length === 0) ? (
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <h2 className="font-semibold text-lg">No items found</h2>
               <p className="text-muted-foreground text-sm">Try adjusting your search or filters</p>

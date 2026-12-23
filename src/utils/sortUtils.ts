@@ -56,3 +56,42 @@ export const sortCollections = (collections: any[], sortBy: SortKey = 'none') =>
   }
   return copy;
 };
+
+/**
+ * Compare two named, dated items (models or collections) for a sort order.
+ * Must match `sortModels` in server-utils/modelQuery.js.
+ */
+export const compareBySort = (a: any, b: any, sortBy: SortKey): number => {
+  const byName = () => (a?.name || '').localeCompare(b?.name || '');
+  switch (sortBy) {
+    case 'name_asc':
+      return byName();
+    case 'name_desc':
+      return -byName();
+    case 'modified_asc':
+      return getModelTimestamp(a) - getModelTimestamp(b) || byName();
+    case 'modified_desc':
+      return getModelTimestamp(b) - getModelTimestamp(a) || byName();
+    default:
+      return 0;
+  }
+};
+
+/**
+ * The collection cards belonging on one page of a server-paged, sorted library:
+ * those sorting after the previous page's last model and not after this page's.
+ * Unsorted, every page leads with all of them.
+ */
+export const collectionsOnPage = <C,>(
+  collections: C[],
+  page: { models: unknown[]; page: number; totalPages: number; previous?: unknown } | null,
+  sortBy: SortKey
+): C[] => {
+  if (sortBy === 'none') return collections;
+  if (!page) return [];
+  const last = page.models[page.models.length - 1];
+  return collections.filter(c =>
+    (page.page <= 1 || !page.previous || compareBySort(c, page.previous, sortBy) > 0) &&
+    (page.page >= page.totalPages || !last || compareBySort(c, last, sortBy) <= 0)
+  );
+};

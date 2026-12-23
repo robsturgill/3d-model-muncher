@@ -1701,22 +1701,26 @@ export function ModelDetailsDrawer({
       // successful save so the UI can show any server-side normalizations.
       let refreshedModel: Model | undefined = undefined;
       try {
-        const allResp = await fetch('/api/models?pageSize=0');
-        if (allResp.ok) {
-          const all = await allResp.json();
-          // Prefer matching by id, fallback to matching by filePath if provided
-          // Use case-insensitive comparison for filePath on case-insensitive file systems
-          const candidate = all.find((m: any) => {
-            if (editedForSave.id && m.id === editedForSave.id) return true;
-            if (editedForSave.filePath && m.filePath) {
-              const normalizedEditedPath = editedForSave.filePath.replace(/\\/g, '/').toLowerCase();
-              const normalizedModelPath = m.filePath.replace(/\\/g, '/').toLowerCase();
-              return normalizedEditedPath === normalizedModelPath;
-            }
-            return false;
-          });
-          if (candidate) refreshedModel = candidate as Model;
+        const lookup = async (params: URLSearchParams) => {
+          const resp = await fetch(`/api/models?${params.toString()}&pageSize=0`);
+          return resp.ok ? ((await resp.json()) as any[]) : [];
+        };
+        let all = editedForSave.id ? await lookup(new URLSearchParams({ ids: editedForSave.id })) : [];
+        if (all.length === 0 && editedForSave.filePath) {
+          all = await lookup(new URLSearchParams({ filePath: editedForSave.filePath }));
         }
+        // Prefer matching by id, fallback to matching by filePath if provided
+        // Use case-insensitive comparison for filePath on case-insensitive file systems
+        const candidate = all.find((m: any) => {
+          if (editedForSave.id && m.id === editedForSave.id) return true;
+          if (editedForSave.filePath && m.filePath) {
+            const normalizedEditedPath = editedForSave.filePath.replace(/\\/g, '/').toLowerCase();
+            const normalizedModelPath = m.filePath.replace(/\\/g, '/').toLowerCase();
+            return normalizedEditedPath === normalizedModelPath;
+          }
+          return false;
+        });
+        if (candidate) refreshedModel = candidate as Model;
       } catch (e) {
         console.warn('Failed to refresh model after save:', e);
       }

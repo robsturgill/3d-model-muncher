@@ -1,4 +1,5 @@
 import { useCallback, useRef, useState, useEffect } from 'react';
+import { fetchModelsByPath } from '../utils/modelQuery';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter, DialogDescription } from './ui/dialog';
 import { Button } from './ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from './ui/select';
@@ -199,13 +200,12 @@ export const ModelUploadDialog: React.FC<ModelUploadDialogProps> = ({ isOpen, on
         setPreviewGenerating(true);
         setPreviewProgress({ current: 0, total: savedPaths.length });
         try {
-          const modelsResp = await fetch('/api/models?pageSize=0');
-          const allModels = modelsResp.ok ? await modelsResp.json() : [];
+          const uploaded = await fetchModelsByPath(savedPaths.map(p => p.replace(/\\/g, '/')));
 
           for (let i = 0; i < savedPaths.length; i++) {
             const rel = savedPaths[i];
             try {
-              const candidate = allModels.find((m: any) => {
+              const candidate = uploaded.find((m: any) => {
                 if (!m) return false;
                 // Normalize paths: convert backslashes to forward slashes and lowercase for comparison
                 const normalizedRel = rel.replace(/\\/g, '/').toLowerCase();
@@ -269,11 +269,10 @@ export const ModelUploadDialog: React.FC<ModelUploadDialogProps> = ({ isOpen, on
         }
       } else if (savedPaths.length > 0) {
         try {
-          const modelsResp = await fetch('/api/models?pageSize=0');
-          const allModels = modelsResp.ok ? await modelsResp.json() : [];
+          const uploaded = await fetchModelsByPath(savedPaths.map(p => p.replace(/\\/g, '/')));
           for (const rel of savedPaths) {
             // Use case-insensitive comparison for file systems like Windows/macOS
-            const candidate = allModels.find((m: any) => {
+            const candidate = uploaded.find((m: any) => {
               if (!m) return false;
               const normalizedRel = rel.replace(/\\/g, '/').toLowerCase();
               
