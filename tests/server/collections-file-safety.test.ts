@@ -76,6 +76,16 @@ describe('a damaged collections.json', () => {
 });
 
 describe('writing collections.json', () => {
+  it('a missing file is a normal empty state and the first write creates it without a backup', async () => {
+    expect(fs.existsSync(collectionsFile)).toBe(false);
+    const res = await request(app).get('/api/collections');
+    expect(res.status).toBe(200);
+    expect(res.body).toMatchObject({ success: true, collections: [] });
+    expect((await create('first')).status).toBe(200);
+    expect(namesIn(collectionsFile)).toEqual(['first']);
+    expect(fs.existsSync(`${collectionsFile}.bak`)).toBe(false);
+  });
+
   it('keeps the previous versions, newest in .bak', async () => {
     for (let i = 1; i <= 8; i++) await create(`c${i}`);
     expect(namesIn(collectionsFile)).toHaveLength(8);

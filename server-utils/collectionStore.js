@@ -84,16 +84,42 @@ function write(file, collections) {
   const current = readText(file);
   if (current === next) return;
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  if (current !== null && current.trim()) keepPrevious(file);
   const tmp = `${file}.tmp`;
-  const fd = fs.openSync(tmp, 'w');
   try {
-    fs.writeFileSync(fd, next, 'utf8');
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    // The new content is complete on disk before anything is rotated or replaced
+    const fd = fs.openSync(tmp, 'w');
+    try {
+      fs.writeFileSync(fd, next, 'utf8');
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (current !== null && current.trim()) keepPrevious(file);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch { /* nothing partial to remove */ }
+    throw e;
   }
-  fs.renameSync(tmp, file);
+}
+
+/**
+ * Like read(), but as a value: `{ ok: true, collections }` or
+ * `{ ok: false, error }` (a CollectionsUnreadable). Any other failure still throws.
+ */
+function load(file) {
+  try {
+    return { ok: true, collections: read(file) };
+  } catch (e) {
+    if (e instanceof CollectionsUnreadable) return { ok: false, error: e };
+    throw e;
+  }
+}
+
+/** The one place the collections file location is decided (COLLECTIONS_FILE overrides it). */
+function resolveFile(env = process.env, cwd = process.cwd()) {
+  const override = typeof env.COLLECTIONS_FILE === 'string' ? env.COLLECTIONS_FILE.trim() : '';
+  if (override) return path.isAbsolute(override) ? override : path.join(cwd, override);
+  return path.join(cwd, 'data', env.NODE_ENV === 'test' ? 'collections.test.json' : 'collections.json');
 }
 
 const idsIn = (collections) => new Set(collections.flatMap((c) =>
@@ -131,7 +157,11 @@ function memberIds(file) {
 
 module.exports = {
   CollectionsUnreadable,
+  BACKUP_COUNT,
+  resolveFile,
+  parse,
   read,
+  load,
   write,
   memberIds,
   backupFiles,
