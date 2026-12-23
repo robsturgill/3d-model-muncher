@@ -191,6 +191,25 @@ function normalizeGroupId(value) {
   return typeof value === 'string' && value.trim() ? value.trim() : makeId('grp');
 }
 
+// The UI addresses groups by id, so a repeat within one collection gets a new one.
+// The replacement follows from the order, so reading twice gives the same answer.
+function uniqueGroupIds(groups) {
+  const taken = new Set(groups.map(group => group && group.id));
+  const seen = new Set();
+  return groups.map(group => {
+    if (!group || !group.id || !seen.has(group.id)) {
+      if (group) seen.add(group.id);
+      return group;
+    }
+    let n = 2;
+    while (taken.has(`${group.id}-${n}`)) n++;
+    const id = `${group.id}-${n}`;
+    taken.add(id);
+    seen.add(id);
+    return { ...group, id };
+  });
+}
+
 // Normalize a client-supplied groups array against the collection's modelIds.
 // `modelIds` is the single source of truth for membership: a group can only
 // reference models that are already in the collection, and never adds any.
@@ -231,7 +250,7 @@ function normalizeCollectionGroups(groups, allowedModelIds) {
     normalized.push({ id: normalizeGroupId(group.id), name, description, modelIds });
   }
 
-  return normalized;
+  return uniqueGroupIds(normalized);
 }
 
 // Used when a request omits `groups`: drop members that are no longer in the
@@ -239,14 +258,14 @@ function normalizeCollectionGroups(groups, allowedModelIds) {
 function reconcileCollectionGroups(groups, allowedModelIds) {
   if (!Array.isArray(groups) || groups.length === 0) return [];
   const allowed = new Set(uniqueStringArray(allowedModelIds));
-  return groups
+  return uniqueGroupIds(groups
     .filter(group => group && typeof group === 'object')
     .map(group => ({
       id: normalizeGroupId(group.id),
       name: typeof group.name === 'string' && group.name.trim() ? group.name.trim() : 'Untitled group',
       description: typeof group.description === 'string' ? group.description : '',
       modelIds: uniqueStringArray(group.modelIds).filter(modelId => allowed.has(modelId)),
-    }));
+    })));
 }
 
 // Shape a collection for an API response without persisting anything. Read paths
@@ -257,7 +276,7 @@ function toCollectionView(collection) {
   return {
     ...collection,
     modelIds: uniqueStringArray(collection.modelIds),
-    groups: Array.isArray(collection.groups) ? collection.groups : [],
+    groups: Array.isArray(collection.groups) ? uniqueGroupIds(collection.groups) : [],
   };
 }
 
@@ -2999,7 +3018,7 @@ function sanitizeRestoredCollection(entry) {
 
   // Each member may be in one group only, and only members can be grouped
   const ungrouped = new Set(modelIds);
-  const groups = (Array.isArray(entry.groups) ? entry.groups : [])
+  const groups = uniqueGroupIds((Array.isArray(entry.groups) ? entry.groups : [])
     .filter(group => group && typeof group === 'object')
     .slice(0, MAX_GROUPS_PER_COLLECTION)
     .map(group => ({
@@ -3007,7 +3026,7 @@ function sanitizeRestoredCollection(entry) {
       name: clip(group.name).trim() || 'Untitled group',
       description: clip(group.description),
       modelIds: uniqueStringArray(group.modelIds).filter(id => ungrouped.delete(id)).slice(0, MAX_MODELS_PER_GROUP),
-    }));
+    })));
 
   const collection = {
     ...entry,

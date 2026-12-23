@@ -94,12 +94,11 @@ export default function CollectionGroupDrawer({
         ));
       } else {
         const selectedIdSet = new Set(normalizedSelectedIds);
-        const strippedGroups = currentGroups
-          .map((entry) => ({
-            ...entry,
-            modelIds: (entry.modelIds || []).filter((modelId) => !selectedIdSet.has(modelId)),
-          }))
-          .filter((entry) => entry.modelIds.length > 0);
+        // A group that loses its members keeps its name
+        const strippedGroups = currentGroups.map((entry) => ({
+          ...entry,
+          modelIds: (entry.modelIds || []).filter((modelId) => !selectedIdSet.has(modelId)),
+        }));
 
         if (createMode === 'existing') {
           nextGroups = strippedGroups.map((entry) => (
@@ -149,12 +148,10 @@ export default function CollectionGroupDrawer({
     setIsRemoving(true);
     try {
       const removableIdSet = new Set(removableIds);
-      const nextGroups = (collection.groups || [])
-        .map((entry) => ({
-          ...entry,
-          modelIds: (entry.modelIds || []).filter((modelId) => !removableIdSet.has(modelId)),
-        }))
-        .filter((entry) => entry.modelIds.length > 0);
+      const nextGroups = (collection.groups || []).map((entry) => ({
+        ...entry,
+        modelIds: (entry.modelIds || []).filter((modelId) => !removableIdSet.has(modelId)),
+      }));
       const remainingIds = (collection.modelIds || []).filter((modelId) => !removableIdSet.has(modelId));
 
       const resp = await fetch('/api/collections', {
