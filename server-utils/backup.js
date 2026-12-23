@@ -447,6 +447,7 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
     // Leave no orphans: discard unused pictures this restore wrote, and move
     // aside those only the replaced files used
     const others = [collectionsFile];
+    await mediaStore.primeReferences(root, [...created, ...dropped]);
     for (const name of mediaStore.findUnreferenced(created, root, others)) {
       try { fs.unlinkSync(path.join(mediaDir, name)); } catch (e) { console.warn('[restore]', e.message); }
     }

@@ -356,6 +356,8 @@ function generateUniqueId(filePath: string, hash?: string): string {
 export interface ScanOptions {
   /** Called with the metadata of each new sidecar before it is written; may change it. */
   beforeWrite?: (metadata: ModelMetadata) => void;
+  /** Awaited before each directory entry, so a long scan can hand back the event loop. */
+  onEntry?: () => Promise<void>;
 }
 
 export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf", options: ScanOptions = {}): Promise<{ processed: number; skipped: number; }> {
@@ -368,6 +370,7 @@ export async function scanDirectory(dir: string, fileType: "3mf" | "stl" = "3mf"
     let localSkipped = 0;
 
     for (const entry of entries) {
+      await options.onEntry?.();
       const fullPath = path.join(currentDir, entry.name);
 
       if (entry.isDirectory()) {

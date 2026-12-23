@@ -13,6 +13,7 @@ const imageExtractor = require('./server-utils/imageExtractor');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
 const backupStore = require('./server-utils/backup');
+const { makeYielder, walkSidecars } = require('./server-utils/fsUtils');
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -299,17 +300,31 @@ function writeSidecar(jsonPath, data) {
   return safeTarget;
 }
 
+// Pick up whatever changed on disk, reading only new, changed and removed sidecars.
+const syncModelIndex = (options) => modelIndex.sync(getAbsoluteModelsPath(), options);
+
+// Collection changes hand the event loop back while they update sidecars, so
+// they queue up: overlapping ones could leave a model hidden in no collection.
+let collectionQueue = Promise.resolve();
+const oneAtATime = (handler) => (req, res) => {
+  const run = collectionQueue.then(() => handler(req, res));
+  collectionQueue = run.catch(() => {});
+  return run;
+};
+
 // Set `hidden` on newly added collection members. Returns the ids that match no
 // model on disk, so the caller can report them.
-function hideCollectionMembers(modelIds) {
+async function hideCollectionMembers(modelIds) {
   if (modelIds.length === 0) return [];
   ensureModelIndex();
   // A miss may be a model added outside the app since the index was built.
-  if (modelIds.some(id => !modelIndex.getMunchieJsonPath(id))) modelIndex.rebuild();
+  if (modelIds.some(id => !modelIndex.getMunchieJsonPath(id))) await syncModelIndex();
   // Resolve every path before writing: a write can change what the index holds.
   const targets = modelIds.map(id => [id, modelIndex.getMunchieJsonPath(id)]);
   const unresolved = [];
+  const yieldNow = makeYielder();
   for (const [mid, jsonPath] of targets) {
+    await yieldNow();
     if (!jsonPath) { unresolved.push(mid); continue; }
     try {
       const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
@@ -355,10 +370,10 @@ function pruneModelsFromCollections(modelIds) {
 
 // Reconcile model hidden flags: any model that is not a member of any collection
 // should not remain hidden. We scan all collections to compute the complete set
-// of member IDs, then iterate munchie files and clear `hidden` when an ID is
-// not present in any collection. This is intended to keep the main library
-// visible unless a model is part of a set/collection.
-function reconcileHiddenFlags() {
+// of member IDs, then clear `hidden` on the models the index lists as hidden
+// whose ID is not present in any collection. This is intended to keep the main
+// library visible unless a model is part of a set/collection.
+async function reconcileHiddenFlags() {
   try {
     const cols = loadCollections();
     const inAnyCollection = new Set();
@@ -370,35 +385,21 @@ function reconcileHiddenFlags() {
     }
 
     ensureModelIndex();
-    const modelsRoot = getAbsoluteModelsPath();
-    (function scan(dir) {
-      let entries = [];
-      try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { /* ignore */ }
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) { scan(full); continue; }
-        if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-          try {
-            const raw = fs.readFileSync(full, 'utf8');
-            const data = raw ? JSON.parse(raw) : null;
-            if (!data || typeof data !== 'object') continue;
-            if (!data.id || typeof data.id !== 'string') continue;
-            const id = modelIndex.resolveId(full, data.id);
-            // If currently hidden but not in any collection, unhide
-            if (data.hidden === true && !inAnyCollection.has(id)) {
-              data.hidden = false;
-              data.id = id;
-              try { data.lastModified = new Date().toISOString(); } catch {}
-              const safeTarget = protectModelFileWrite(full);
-              const tmp = safeTarget + '.tmp';
-              fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-              fs.renameSync(tmp, safeTarget);
-              try { postProcessMunchieFile(safeTarget); } catch {}
-            }
-          } catch { /* ignore per-file errors */ }
-        }
-      }
-    })(modelsRoot);
+    const yieldNow = makeYielder();
+    for (const hidden of modelIndex.getHidden()) {
+      if (inAnyCollection.has(hidden.id)) continue;
+      await yieldNow();
+      try {
+        const data = JSON.parse(fs.readFileSync(hidden.jsonPath, 'utf8'));
+        if (!data || !data.id || typeof data.id !== 'string' || data.hidden !== true) continue;
+        const id = modelIndex.resolveId(hidden.jsonPath, data.id);
+        if (inAnyCollection.has(id)) continue;
+        data.hidden = false;
+        data.id = id;
+        data.lastModified = new Date().toISOString();
+        modelIndex.refresh(writeSidecar(hidden.jsonPath, data));
+      } catch { /* ignore per-file errors */ }
+    }
   } catch (e) {
     console.warn('reconcileHiddenFlags error:', e && e.message ? e.message : e);
   }
@@ -432,7 +433,7 @@ app.get('/api/collections', (req, res) => {
 });
 
 // Create or update a collection
-app.post('/api/collections', (req, res) => {
+app.post('/api/collections', oneAtATime(async (req, res) => {
   try {
     const { id, name, description = '', modelIds = [], coverModelId, category = '', tags = [], images = [], groups } = req.body || {};
     if (!name || typeof name !== 'string' || name.trim() === '') {
@@ -473,13 +474,12 @@ app.post('/api/collections', (req, res) => {
       // Hide any newly added models (those present in updated.modelIds but not in prev.modelIds)
       try {
         const before = new Set(Array.isArray(prev.modelIds) ? prev.modelIds : []);
-        unresolvedModelIds = hideCollectionMembers(updated.modelIds.filter(mid => !before.has(mid)));
+        unresolvedModelIds = await hideCollectionMembers(updated.modelIds.filter(mid => !before.has(mid)));
       } catch (e) {
         console.warn('Error while marking models hidden during collection update:', e && e.message ? e.message : e);
       }
       // After update, ensure models no longer in any collection are unhidden
-      try { reconcileHiddenFlags(); } catch {}
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[collections] Index rebuild failed:', e.message); }
+      await reconcileHiddenFlags();
       result = updated;
     } else {
       const normalizedIds = uniqueStringArray(modelIds);
@@ -489,13 +489,12 @@ app.post('/api/collections', (req, res) => {
       if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collection' });
       // Newly created collection: mark included models as hidden in their munchie files
       try {
-        unresolvedModelIds = hideCollectionMembers(normalizedIds);
+        unresolvedModelIds = await hideCollectionMembers(normalizedIds);
       } catch (e) {
         console.warn('Error while marking models hidden during collection creation:', e && e.message ? e.message : e);
       }
       // After creation, also reconcile to unhide anything not in any collection
-      try { reconcileHiddenFlags(); } catch {}
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[collections] Index rebuild failed:', e.message); }
+      await reconcileHiddenFlags();
       result = newCol;
     }
     res.json({
@@ -510,10 +509,10 @@ app.post('/api/collections', (req, res) => {
     console.error('/api/collections error:', e);
     res.status(500).json({ success: false, error: 'Server error' });
   }
-});
+}));
 
 // Delete a collection
-app.delete('/api/collections/:id', (req, res) => {
+app.delete('/api/collections/:id', oneAtATime(async (req, res) => {
   try {
     const { id } = req.params;
     const cols = loadCollections();
@@ -522,13 +521,12 @@ app.delete('/api/collections/:id', (req, res) => {
     const removed = cols.splice(idx, 1)[0];
     if (!saveCollections(cols)) return res.status(500).json({ success: false, error: 'Failed to save collections' });
     // After deletion, some models may no longer belong to any collection; unhide them
-    try { reconcileHiddenFlags(); } catch {}
-    try { modelIndex.rebuild(); } catch (e) { console.warn('[collections] Index rebuild failed:', e.message); }
+    await reconcileHiddenFlags();
     res.json({ success: true, deleted: removed });
   } catch (e) {
     res.status(500).json({ success: false, error: 'Server error' });
   }
-});
+}));
 
 // Serve model files from the models directory. The configured directory can be
 // updated at runtime by saving `data/config.json`. We create a small wrapper
@@ -626,10 +624,13 @@ function protectModelFileWrite(targetPath) {
  * `keptBy` is the sidecar that replaced the one naming them, which spares a
  * library-wide check when nothing was dropped.
  */
-function removeUnusedMedia(names, keptBy) {
+async function removeUnusedMedia(names, keptBy) {
   for (const name of mediaStore.mediaReferences(keptBy)) names.delete(name);
   if (names.size === 0) return;
-  mediaStore.removeUnreferenced(names, getAbsoluteModelsPath(), [collectionsFilePath]);
+  const modelsDir = getAbsoluteModelsPath();
+  // Reads the sidecars in slices first, so the check itself is quick
+  await mediaStore.primeReferences(modelsDir, names);
+  mediaStore.removeUnreferenced(names, modelsDir, [collectionsFilePath]);
 }
 
 /** Media files named by a sidecar, to check once it has been changed or removed. */
@@ -1109,8 +1110,6 @@ app.post('/api/save-model', async (req, res) => {
     } catch (e) {
       console.warn('postProcessMunchieFile failed after save for', safeTargetPath, e);
     }
-    // Images this save dropped go too, unless something else still uses them
-    removeUnusedMedia(mediaStore.mediaReferences(existing), updated);
     // Read back the saved file and return it as the authoritative refreshed model
     let refreshedModel = undefined;
     try {
@@ -1123,6 +1122,9 @@ app.post('/api/save-model', async (req, res) => {
 
     // Keep the in-memory index in sync after save
     modelIndex.refresh(safeTargetPath);
+
+    // Images this save dropped go too, unless something else still uses them
+    await removeUnusedMedia(mediaStore.mediaReferences(existing), updated);
 
     // Return cleaned/rejected related_files and refreshedModel for client feedback
     res.json({ success: true, cleaned_related_files: cleanChanges.related_files || [], rejected_related_files: rejectedRelatedFiles, refreshedModel: imageExtractor.translateV2ToUrls(refreshedModel) });
@@ -1309,6 +1311,7 @@ app.post('/api/scan-models', async (req, res) => {
     const { fileType = "3mf", stream = false } = req.body; // "3mf" or "stl" only
     const dir = getModelsDirectory();
     const result = await scanDirectory(dir, fileType, {
+      onEntry: makeYielder(),
       // New sidecars are v2 from the start; existing ones are not migrated here
       beforeWrite: (metadata) => {
         imageExtractor.externalizeImages(metadata, getAbsoluteModelsPath());
@@ -1435,22 +1438,15 @@ app.post('/api/scan-models', async (req, res) => {
       }
     }
 
-    // Walk the models directory and migrate munchie files
-    function scanAndMigrate(dir) {
-      const entries = fs.readdirSync(dir, { withFileTypes: true });
-      for (const entry of entries) {
-        const full = path.join(dir, entry.name);
-        if (entry.isDirectory()) {
-          scanAndMigrate(full);
-        } else if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-          const changed = migrateFile(full);
-          // If client requested streaming, send a progress line
-          if (stream) {
-            try {
-              res.write(JSON.stringify({ type: 'migrate-file', file: path.relative(modelsDir, full).replace(/\\/g, '/'), changed: !!changed }) + '\n');
-            } catch (e) { /* ignore write errors */ }
-          }
-        }
+    // Migrate each sidecar and hand the event loop back between them: `each`
+    // runs after a file has been looked at.
+    async function migrateAll(each) {
+      const yieldNow = makeYielder();
+      const sidecars = [];
+      for await (const full of walkSidecars(modelsDir)) sidecars.push(full);
+      for (const full of sidecars) {
+        await yieldNow();
+        if (fs.existsSync(full)) each(full, migrateFile(full)); // may have been deleted meanwhile
       }
     }
 
@@ -1460,68 +1456,40 @@ app.post('/api/scan-models', async (req, res) => {
       // Start with an initial line containing scan result
       res.write(JSON.stringify({ type: 'scan-complete', processed: result.processed, skipped: result.skipped }) + '\n');
       try {
-        scanAndMigrate(modelsDir);
+        await migrateAll((full, changed) => {
+          // Send a progress line per file
+          try {
+            res.write(JSON.stringify({ type: 'migrate-file', file: path.relative(modelsDir, full).replace(/\\/g, '/'), changed: !!changed }) + '\n');
+          } catch (e) { /* ignore write errors */ }
+        });
       } catch (e) {
         console.warn('Migration during scan failed:', e);
         res.write(JSON.stringify({ type: 'error', error: String(e) }) + '\n');
       }
+      // Index what the scan found before telling the client it is done
+      try { await syncModelIndex(); } catch (e) { console.warn('[scan-models] Index update failed:', e.message); }
       // Final summary
-  res.write(JSON.stringify({ type: 'done', success: true, processed: result.processed, skipped: result.skipped, skippedFiles: skipped.length, errors }) + '\n');
-      // Rebuild the in-memory index after scan
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[scan-models] Index rebuild failed:', e.message); }
+      res.write(JSON.stringify({ type: 'done', success: true, processed: result.processed, skipped: result.skipped, skippedFiles: skipped.length, errors }) + '\n');
       return res.end();
     } else {
       // Non-streaming: run migration and respond with final JSON
-      try {
-        scanAndMigrate(modelsDir);
-      } catch (e) {
-        console.warn('Migration during scan failed:', e);
-      }
-      // Post-process any remaining munchie files (defensive)
-      try {
-        function findAndPostProcess(directory) {
-          const entries = fs.readdirSync(directory, { withFileTypes: true });
-          for (const entry of entries) {
-            const full = path.join(directory, entry.name);
-            if (entry.isDirectory()) {
-              findAndPostProcess(full);
-            } else if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-              try { postProcessMunchieFile(full); } catch (e) { /* ignore */ }
-            }
-          }
-        }
-        findAndPostProcess(modelsDir);
-      } catch (e) {
-        console.warn('Post-processing after migration failed:', e);
-      }
-
       // Detect orphan munchie.json files (munchie exists but corresponding .3mf/.stl missing)
       const orphanMunchies = [];
       try {
-        function findOrphans(directory) {
-          const entries = fs.readdirSync(directory, { withFileTypes: true });
-          for (const entry of entries) {
-            const full = path.join(directory, entry.name);
-            if (entry.isDirectory()) {
-              findOrphans(full);
-            } else if (entry.isFile() && (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json'))) {
-              // compute expected model filename
-              const base = entry.name.replace(/-munchie\.json$/i, '').replace(/-stl-munchie\.json$/i, '');
-              const threeMfCandidate = path.join(path.dirname(full), base + '.3mf');
-              const stlCandidate = path.join(path.dirname(full), base + '.stl');
-              if (!fs.existsSync(threeMfCandidate) && !fs.existsSync(stlCandidate)) {
-                orphanMunchies.push(path.relative(modelsDir, full).replace(/\\/g, '/'));
-              }
-            }
+        await migrateAll((full) => {
+          // compute expected model filename
+          const base = path.basename(full).replace(/-munchie\.json$/i, '').replace(/-stl-munchie\.json$/i, '');
+          const threeMfCandidate = path.join(path.dirname(full), base + '.3mf');
+          const stlCandidate = path.join(path.dirname(full), base + '.stl');
+          if (!fs.existsSync(threeMfCandidate) && !fs.existsSync(stlCandidate)) {
+            orphanMunchies.push(path.relative(modelsDir, full).replace(/\\/g, '/'));
           }
-        }
-        findOrphans(modelsDir);
+        });
       } catch (e) {
-        console.warn('Orphan munchie detection failed:', e);
+        console.warn('Migration during scan failed:', e);
       }
 
-      // Rebuild the in-memory index after scan
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[scan-models] Index rebuild failed:', e.message); }
+      try { await syncModelIndex(); } catch (e) { console.warn('[scan-models] Index update failed:', e.message); }
 
       res.json({ success: true, message: 'Model JSON files generated and updated successfully.', processed: result.processed, skipped: result.skipped, skippedFiles: skipped.length, errors, orphanMunchies });
     }
@@ -1617,8 +1585,24 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
     let processed = 0;
     let errors = [];
 
-    // Build a list of existing munchie files (with filePath and jsonPath)
-    let allModels = [];
+    // Models the index does not list are looked for on disk, once
+    let allModels = null;
+    function readModel(fullPath) {
+      try {
+        const model = JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+        const relativePath = path.relative(modelsDir, fullPath);
+        if (fullPath.endsWith('-stl-munchie.json')) {
+          model.filePath = relativePath.replace('-stl-munchie.json', '.stl');
+        } else {
+          model.filePath = relativePath.replace('-munchie.json', '.3mf');
+        }
+        model.jsonPath = fullPath;
+        return model;
+      } catch (e) {
+        console.warn('Skipping invalid munchie file during regenerate scan:', fullPath, e);
+        return null;
+      }
+    }
     function scanForModels(directory) {
       const entries = fs.readdirSync(directory, { withFileTypes: true });
       for (const entry of entries) {
@@ -1626,25 +1610,19 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
         if (entry.isDirectory()) {
           scanForModels(fullPath);
         } else if (entry.name.endsWith('-munchie.json') || entry.name.endsWith('-stl-munchie.json')) {
-          try {
-            const fileContent = fs.readFileSync(fullPath, 'utf8');
-            const model = JSON.parse(fileContent);
-            const relativePath = path.relative(modelsDir, fullPath);
-            if (entry.name.endsWith('-stl-munchie.json')) {
-              model.filePath = relativePath.replace('-stl-munchie.json', '.stl');
-            } else {
-              model.filePath = relativePath.replace('-munchie.json', '.3mf');
-            }
-            model.jsonPath = fullPath;
-            allModels.push(model);
-          } catch (e) {
-            console.warn('Skipping invalid munchie file during regenerate scan:', fullPath, e);
-          }
+          const model = readModel(fullPath);
+          if (model) allModels.push(model);
         }
       }
     }
+    function findUnlisted(modelId) {
+      if (!allModels) {
+        allModels = [];
+        scanForModels(modelsDir);
+      }
+      return allModels.find(m => m.id === modelId);
+    }
 
-    scanForModels(modelsDir);
     ensureModelIndex();
     // Looked up before any file changes, so ids mean what the client last saw
     const requestedPaths = new Map((Array.isArray(modelIds) ? modelIds : [])
@@ -1773,6 +1751,7 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
           if (!keptMedia.has(name)) replacedMedia.add(name);
         }
         await postProcessMunchieFile(jsonPath);
+        modelIndex.refresh(jsonPath);
 
         return { success: true };
       } catch (error) {
@@ -1780,13 +1759,14 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
       }
     }
 
+    const yieldNow = makeYielder();
+
     // First, handle any requested modelIds (existing munchie-based regeneration)
     if (Array.isArray(modelIds) && modelIds.length > 0) {
       for (const modelId of modelIds) {
+        await yieldNow();
         const indexedPath = requestedPaths.get(modelId);
-        const model = indexedPath
-          ? allModels.find(m => path.resolve(m.jsonPath) === indexedPath)
-          : allModels.find(m => m.id === modelId);
+        const model = indexedPath ? readModel(indexedPath) : findUnlisted(modelId);
         if (!model) {
           errors.push({ modelId, error: 'Model not found' });
           continue;
@@ -1811,6 +1791,7 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
     // Next, handle any provided filePaths (relative to models dir)
     if (Array.isArray(filePaths) && filePaths.length > 0) {
       for (const rawPath of filePaths) {
+        await yieldNow();
         try {
           if (!rawPath || typeof rawPath !== 'string') { errors.push({ filePath: rawPath, error: 'Invalid path' }); continue; }
           let rel = rawPath.replace(/\\/g, '/').replace(/^\//, '');
@@ -1838,12 +1819,7 @@ app.post('/api/regenerate-munchie-files', async (req, res) => {
       }
     }
 
-    removeUnusedMedia(replacedMedia);
-
-    // Rebuild index after regeneration
-    if (processed > 0) {
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[regenerate] Index rebuild failed:', e.message); }
-    }
+    await removeUnusedMedia(replacedMedia);
 
     res.json({ success: errors.length === 0, processed, errors, message: `Regenerated ${processed} munchie files${errors.length > 0 ? ` with ${errors.length} errors` : ''}` });
   } catch (error) {
@@ -2006,9 +1982,9 @@ app.post('/api/upload-models', upload.array('files'), async (req, res) => {
       }
     }
 
-    // Add newly uploaded models to the index
-    if (processed.length > 0) {
-      try { modelIndex.rebuild(); } catch (e) { console.warn('[upload-models] Index rebuild failed:', e.message); }
+    // Also covers a file that was saved but could not be processed
+    for (const rel of saved) {
+      modelIndex.refresh(path.join(modelsDir, rel.replace(/\.3mf$/i, '-munchie.json').replace(/\.stl$/i, '-stl-munchie.json')));
     }
 
     res.json({ success: errors.length === 0, saved, processed, errors });
@@ -2382,7 +2358,9 @@ app.post('/api/hash-check', async (req, res) => {
 
     // Process all found models
     try { console.log('[debug] /api/hash-check base entries count=', Object.keys(cleanedModelMap).length); } catch (e) {}
+    const yieldNow = makeYielder();
     for (const base in cleanedModelMap) {
+      await yieldNow();
       const entry = cleanedModelMap[base];
       const threeMFPath = entry.threeMF ? path.join(modelsDir, entry.threeMF) : null;
       const stlPath = entry.stl ? path.join(modelsDir, entry.stl) : null;
@@ -2585,7 +2563,7 @@ app.get('/api/load-model', async (req, res) => {
   }
 });
 
-app.post('/api/delete-models', (req, res) => {
+app.post('/api/delete-models', async (req, res) => {
   const { files } = req.body; // array of file paths relative to models dir
   if (!Array.isArray(files)) {
     return res.status(400).json({ success: false, error: 'No files provided' });
@@ -2596,14 +2574,13 @@ app.post('/api/delete-models', (req, res) => {
   let errors = [];
   const removedMedia = new Set();
   ensureModelIndex();
-  // Sidecar -> listed id for every model these files belong to, taken up front
+  // Sidecar -> listed id (or null) for everything these files belong to, taken up front
   const affected = new Map();
   for (const file of files) {
     const jsonPath = path.resolve(modelsDir, String(file))
       .replace(/\.3mf$/i, '-munchie.json')
       .replace(/\.stl$/i, '-stl-munchie.json');
-    const id = modelIndex.getIdForPath(jsonPath);
-    if (id) affected.set(jsonPath, id);
+    affected.set(jsonPath, modelIndex.getIdForPath(jsonPath));
   }
   files.forEach(file => {
     const filePath = path.resolve(modelsDir, file);
@@ -2624,10 +2601,10 @@ app.post('/api/delete-models', (req, res) => {
   if (deleted.length > 0) {
     const gone = [];
     for (const [jsonPath, id] of affected) {
-      if (modelIndex.refresh(jsonPath) === null) gone.push(id);
+      if (modelIndex.refresh(jsonPath) === null && id) gone.push(id);
     }
     pruneModelsFromCollections(gone);
-    removeUnusedMedia(removedMedia);
+    await removeUnusedMedia(removedMedia);
   }
   res.json({ success: errors.length === 0, deleted, errors });
 });
@@ -2843,8 +2820,9 @@ app.delete('/api/models/delete', async (req, res) => {
     let deleted = [];
     let errors = [];
 
-    // Scan for all models (both 3MF and STL) using the same logic as the main API
-    let allModels = [];
+    // Models the index does not list are looked for on disk, once, with the same
+    // logic as the main API
+    let allModels = null;
     
     function scanForModels(directory) {
       const entries = fs.readdirSync(directory, { withFileTypes: true });
@@ -2877,7 +2855,14 @@ app.delete('/api/models/delete', async (req, res) => {
       }
     }
     
-    scanForModels(modelsDir);
+    function findUnlisted(modelId) {
+      if (!allModels) {
+        allModels = [];
+        scanForModels(modelsDir);
+      }
+      return allModels.find(m => m.id === modelId);
+    }
+
     ensureModelIndex();
 
     // Resolve every id before deleting anything: removing one sidecar can change
@@ -2887,12 +2872,14 @@ app.delete('/api/models/delete', async (req, res) => {
       const indexed = jsonPath && modelIndex.get(modelId);
       if (indexed) return { modelId, jsonPath, model: { name: indexed.name, filePath: indexed.filePath } };
       // Sidecars the index skips (e.g. model file already gone)
-      return { modelId, jsonPath: null, model: allModels.find(m => m.id === modelId) };
+      return { modelId, jsonPath: null, model: findUnlisted(modelId) };
     });
-    const handled = [];
     const removedMedia = new Set();
+    const gone = [];
+    const yieldNow = makeYielder();
 
     for (const { modelId, model, jsonPath: indexedJsonPath } of targets) {
+      await yieldNow();
       console.log(`Processing model ID: ${modelId}`);
       
       if (!model) {
@@ -2949,7 +2936,6 @@ app.delete('/api/models/delete', async (req, res) => {
 
       console.log('Files to delete for model:', modelId, filesToDelete);
       const sidecar = indexedJsonPath || filesToDelete.find(f => f.type === 'json')?.path;
-      if (sidecar) handled.push({ modelId, sidecar });
 
       // Delete each file
       for (const fileInfo of filesToDelete) {
@@ -2968,15 +2954,14 @@ app.delete('/api/models/delete', async (req, res) => {
           errors.push({ modelId, type: fileInfo.type, error: err.message });
         }
       }
+
+      // Drop it from the index right away if it is no longer listed
+      if (sidecar && modelIndex.refresh(sidecar) === null) gone.push(modelId);
     }
 
-    // Drop what is no longer listed from the index and from collections
-    const gone = [];
-    for (const { modelId, sidecar } of handled) {
-      if (modelIndex.refresh(sidecar) === null) gone.push(modelId);
-    }
+    // ... and from collections
     pruneModelsFromCollections(gone);
-    removeUnusedMedia(removedMedia);
+    await removeUnusedMedia(removedMedia);
 
   console.log(`Deletion summary: ${deleted.length} files deleted, ${errors.length} errors`);
   safeLog('Deleted files:', deleted);
@@ -3067,15 +3052,21 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
   const modelsDir = getAbsoluteModelsPath();
   try {
     const { computeMD5 } = require('./dist-backend/utils/threeMFToJson');
-    const results = await backupStore.restore({
-      open,
-      modelsRoot: modelsDir,
-      collectionsFile: collectionsFilePath,
-      backupRoot: getBackupRoot(),
-      strategy,
-      computeMD5,
-      restoreCollections: (incoming, errors) => restoreCollections(incoming, collectionsStrategy, errors),
-    });
+    let results;
+    try {
+      results = await backupStore.restore({
+        open,
+        modelsRoot: modelsDir,
+        collectionsFile: collectionsFilePath,
+        backupRoot: getBackupRoot(),
+        strategy,
+        computeMD5,
+        restoreCollections: (incoming, errors) => restoreCollections(incoming, collectionsStrategy, errors),
+      });
+    } finally {
+      // Also after a failure: some sidecars may already have been replaced
+      try { await modelIndex.sync(modelsDir); } catch (e) { console.warn('[restore] Index update failed:', e.message); }
+    }
     const summary = `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors` +
       (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '');
     res.json({
@@ -3091,8 +3082,6 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
     const status = error instanceof backupStore.InvalidBackup ? 400 : 500;
     res.status(status).json({ success: false, error: error.message });
   } finally {
-    // Also after a failure: some sidecars may already have been replaced
-    try { modelIndex.buildIndex(modelsDir); } catch (e) { console.warn('[restore] Index rebuild failed:', e.message); }
     release();
   }
 }
@@ -3210,10 +3199,10 @@ app.get('/api/model-thumbnail/:id', (req, res) => {
 });
 
 // API endpoint to manually rebuild the in-memory model index
-app.post('/api/rebuild-index', (req, res) => {
+app.post('/api/rebuild-index', async (req, res) => {
   try {
-    const absolutePath = getAbsoluteModelsPath();
-    modelIndex.buildIndex(absolutePath);
+    // Every sidecar is read again, in slices so the server stays responsive
+    await syncModelIndex({ force: true });
     res.json({ success: true, count: modelIndex.size() });
   } catch (e) {
     console.error('Index rebuild error:', e);
@@ -3316,10 +3305,12 @@ app.get(/^(?!\/api|\/models).*$/, (req, res) => {
 });
 
 if (require.main === module) {
-  // Build the in-memory model index before accepting requests
+  // Build the in-memory model index before accepting requests. The cache file
+  // spares re-reading unchanged sidecars; deleting it is always safe.
   try {
     const absoluteModelsPath = getAbsoluteModelsPath();
-    modelIndex.buildIndex(absoluteModelsPath);
+    modelIndex.configureCache(process.env.MUNCHIE_INDEX_CACHE || path.join(process.cwd(), 'data', 'index-cache.json'));
+    modelIndex.loadIndex(absoluteModelsPath);
   } catch (e) {
     console.warn('[startup] Failed to build model index:', e.message);
   }

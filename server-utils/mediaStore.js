@@ -13,6 +13,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { makeYielder, walkSidecars } = require('./fsUtils');
 
 const MEDIA_DIR_NAME = '.munchie_media';
 const MEDIA_URL_PREFIX = '/api/media/';
@@ -126,6 +127,30 @@ function referencesIn(file, nextCache) {
 }
 
 /**
+ * Read every sidecar's references in slices, so that the next
+ * `findUnreferenced` only has to stat them and blocks much more briefly. The
+ * check itself stays synchronous: nothing can add a reference halfway through.
+ * Does nothing when none of `candidates` exists, as there is then no check.
+ */
+async function primeReferences(modelsRoot, candidates) {
+  const mediaDir = getMediaDir(modelsRoot);
+  const exists = (value) => {
+    const name = toMediaName(value);
+    return !!name && fs.existsSync(path.join(mediaDir, name));
+  };
+  if (![...candidates].some(exists)) return;
+  const yieldNow = makeYielder();
+  try {
+    for await (const file of walkSidecars(modelsRoot)) {
+      try { referencesIn(file, referenceCache); } catch { /* findUnreferenced reports it */ }
+      await yieldNow();
+    }
+  } catch (e) {
+    console.warn('[mediaStore] Cannot read the library ahead:', e.message);
+  }
+}
+
+/**
  * Those of `candidates` that exist and that nothing on disk refers to.
  *
  * Every sidecar is checked, including ones the model list skips. If any of them
@@ -198,6 +223,7 @@ module.exports = {
   storeDataUrl,
   toMediaName,
   mediaReferences,
+  primeReferences,
   findUnreferenced,
   removeUnreferenced,
 };
