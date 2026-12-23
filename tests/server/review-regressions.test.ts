@@ -189,6 +189,15 @@ describe('undoing when a converted model is gone for good', () => {
   });
 });
 
+it('loads a sidecar whose name contains two dots, but not one outside the library', async () => {
+  seed('Vase..final.stl');
+  await rebuild();
+  const load = (filePath: string) => request(app).get('/api/load-model').query({ filePath });
+  expect((await load('Vase..final-stl-munchie.json')).status).toBe(200);
+  expect((await load('../Vase..final-stl-munchie.json')).status).toBe(400);
+  expect((await load('a\\..\\..\\x.json')).status).toBe(400);
+});
+
 describe('while a restore or an undo is rewriting the library', () => {
   it.each(['restore', 'undoing the image conversion'])('refuses saves and keeps pictures (%s)', async (name) => {
     seed('a.stl', { parsedImages: [png('a')] });

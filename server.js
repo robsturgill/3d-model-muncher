@@ -2648,7 +2648,8 @@ app.get('/api/load-model', async (req, res) => {
       // Normalize incoming slashes and strip leading slash if present
       let rel = filePath.replace(/\\/g, '/').replace(/^\//, '');
       // Prevent traversal attempts
-      if (rel.includes('..')) return res.status(400).json({ success: false, error: 'Invalid relative path' });
+      // Only a ".." folder climbs out; "Vase..final" is an ordinary name
+      if (rel.split('/').includes('..')) return res.status(400).json({ success: false, error: 'Invalid relative path' });
       fullPath = path.join(modelsDir, rel);
     }
     safeLog('Resolved path for /api/load-model', { resolved: fullPath });
