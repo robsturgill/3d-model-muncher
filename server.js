@@ -11,6 +11,7 @@ const { ConfigManager } = require('./dist-backend/utils/configManager');
 const modelIndex = require('./server-utils/modelIndex');
 const modelQuery = require('./server-utils/modelQuery');
 const imageExtractor = require('./server-utils/imageExtractor');
+const hiddenUpgrade = require('./server-utils/hiddenUpgrade');
 const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
@@ -282,6 +283,53 @@ function collectionMemberIds(collectionId) {
 function ensureModelIndex() {
   const root = path.resolve(getAbsoluteModelsPath());
   if (modelIndex.size() === 0 || modelIndex.getModelsRoot() !== root) modelIndex.buildIndex(root);
+  upgradeLibrary();
+}
+
+// Clear a `hidden` flag written by a collection: only on a model that is still a
+// member, which therefore stays out of the grid. Returns the id if it did.
+function clearCollectionHidden(jsonPath, members) {
+  const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
+  const id = modelIndex.resolveId(jsonPath, data.id);
+  if (data.hidden !== true || !members.has(id)) return null;
+  data.hidden = false;
+  data.id = id;
+  modelIndex.refresh(writeSidecar(jsonPath, data));
+  return id;
+}
+
+let upgradedRoot = null;
+
+// See server-utils/hiddenUpgrade.js. Must run before any collection is written.
+function upgradeLibrary() {
+  const root = modelIndex.getModelsRoot();
+  // No models may mean a share that is not mounted yet: wait until there are some
+  if (!root || root === upgradedRoot || modelIndex.size() === 0) return;
+  let members;
+  try {
+    members = new Set(loadCollections().flatMap(c => uniqueStringArray(c.modelIds)));
+  } catch {
+    return; // reported by the collection routes; tried again once it is readable
+  }
+  upgradedRoot = root;
+  try {
+    hiddenUpgrade.run({
+      root,
+      candidates: () => modelIndex.getHidden().filter(m => members.has(m.id)).map(m => m.jsonPath),
+      clear: (jsonPath) => clearCollectionHidden(jsonPath, members),
+    });
+  } catch (e) {
+    console.error('[hidden-upgrade] Not run:', e.message);
+  }
+}
+
+// Index entries with `inCollection` set from collections.json. Membership is
+// worked out here and never stored in sidecars.
+function listedModels() {
+  const members = collectionStore.memberIds(collectionsFilePath);
+  const models = modelIndex.getAll();
+  for (const model of models) if (members.has(model.id)) model.inCollection = true;
+  return models;
 }
 
 // Atomically replace a sidecar that already exists.
@@ -297,8 +345,7 @@ function writeSidecar(jsonPath, data) {
 // Pick up whatever changed on disk, reading only new, changed and removed sidecars.
 const syncModelIndex = (options) => modelIndex.sync(getAbsoluteModelsPath(), options);
 
-// Collection changes hand the event loop back while they update sidecars, so
-// they queue up: overlapping ones could leave a model hidden in no collection.
+// Collection changes can hand the event loop back, so they queue up.
 let collectionQueue = Promise.resolve();
 const oneAtATime = (handler) => (req, res) => {
   const run = collectionQueue.then(() => handler(req, res));
@@ -306,39 +353,35 @@ const oneAtATime = (handler) => (req, res) => {
   return run;
 };
 
-// Set `hidden` on newly added collection members. Returns the ids that match no
-// model on disk, so the caller can report them.
-async function hideCollectionMembers(modelIds) {
+// Ids held by collections must keep meaning the same model. A suffixed id (two
+// sidecars storing one id) is written to its sidecar for that; nothing about
+// membership is. Returns the ids that match no model, so they can be reported.
+async function recordMembers(modelIds) {
   if (modelIds.length === 0) return [];
   ensureModelIndex();
   // A miss may be a model added outside the app since the index was built.
   if (modelIds.some(id => !modelIndex.getMunchieJsonPath(id))) await syncModelIndex();
   // Resolve every path before writing: a write can change what the index holds.
   const targets = modelIds.map(id => [id, modelIndex.getMunchieJsonPath(id)]);
-  const unresolved = [];
   const yieldNow = makeYielder();
   for (const [mid, jsonPath] of targets) {
+    if (!jsonPath || !mid.includes('~')) continue;
     await yieldNow();
-    if (!jsonPath) { unresolved.push(mid); continue; }
     try {
       const data = JSON.parse(fs.readFileSync(jsonPath, 'utf8'));
-      if (!data || typeof data !== 'object') continue;
-      // Persist a suffixed id now that collections.json refers to it.
       const id = modelIndex.resolveId(jsonPath, data.id);
-      if (data.hidden === true && data.id === id) continue;
+      if (data.id === id) continue;
       data.id = id;
-      data.hidden = true;
-      data.lastModified = new Date().toISOString();
       modelIndex.refresh(writeSidecar(jsonPath, data));
     } catch (e) {
-      console.warn('Failed to mark collection member hidden:', mid, e && e.message ? e.message : e);
+      console.warn('Failed to store the id of a collection member:', mid, e && e.message ? e.message : e);
     }
   }
+  const unresolved = targets.filter(([, jsonPath]) => !jsonPath).map(([mid]) => mid);
   if (unresolved.length > 0) console.warn('[collections] No model found for ids:', unresolved);
   return unresolved;
 }
 
-// Drop deleted models from every collection: membership, groups and cover.
 // Returns why it could not, so that a delete still succeeds and can say so.
 function pruneModelsFromCollections(modelIds) {
   try {
@@ -371,43 +414,6 @@ function pruneCollections(modelIds) {
     return updated;
   });
   if (changed) saveCollections(next);
-}
-
-// Reconcile model hidden flags: any model that is not a member of any collection
-// should not remain hidden. We scan all collections to compute the complete set
-// of member IDs, then clear `hidden` on the models the index lists as hidden
-// whose ID is not present in any collection. This is intended to keep the main
-// library visible unless a model is part of a set/collection.
-async function reconcileHiddenFlags() {
-  try {
-    const cols = loadCollections();
-    const inAnyCollection = new Set();
-    for (const c of cols) {
-      const ids = Array.isArray(c?.modelIds) ? c.modelIds : [];
-      for (const id of ids) {
-        if (typeof id === 'string' && id) inAnyCollection.add(id);
-      }
-    }
-
-    ensureModelIndex();
-    const yieldNow = makeYielder();
-    for (const hidden of modelIndex.getHidden()) {
-      if (inAnyCollection.has(hidden.id)) continue;
-      await yieldNow();
-      try {
-        const data = JSON.parse(fs.readFileSync(hidden.jsonPath, 'utf8'));
-        if (!data || !data.id || typeof data.id !== 'string' || data.hidden !== true) continue;
-        const id = modelIndex.resolveId(hidden.jsonPath, data.id);
-        if (inAnyCollection.has(id)) continue;
-        data.hidden = false;
-        data.id = id;
-        data.lastModified = new Date().toISOString();
-        modelIndex.refresh(writeSidecar(hidden.jsonPath, data));
-      } catch { /* ignore per-file errors */ }
-    }
-  } catch (e) {
-    console.warn('reconcileHiddenFlags error:', e && e.message ? e.message : e);
-  }
 }
 
 function makeId(prefix = 'col') {
@@ -484,6 +490,7 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
     // An absent `modelIds` means "leave membership alone"; an empty array means "clear it".
     const hasModelIdsPayload = Object.prototype.hasOwnProperty.call(body, 'modelIds');
 
+    ensureModelIndex(); // upgrades an older library before its collections change
     const cols = loadCollections();
     let result;
     let unresolvedModelIds = [];
@@ -503,15 +510,12 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       if (Array.isArray(images)) updated.images = images.filter(s => typeof s === 'string');
       cols[idx] = updated;
       saveCollections(cols);
-      // Hide any newly added models (those present in updated.modelIds but not in prev.modelIds)
       try {
         const before = new Set(Array.isArray(prev.modelIds) ? prev.modelIds : []);
-        unresolvedModelIds = await hideCollectionMembers(updated.modelIds.filter(mid => !before.has(mid)));
+        unresolvedModelIds = await recordMembers(updated.modelIds.filter(mid => !before.has(mid)));
       } catch (e) {
-        console.warn('Error while marking models hidden during collection update:', e && e.message ? e.message : e);
+        console.warn('Error while checking new collection members:', e && e.message ? e.message : e);
       }
-      // After update, ensure models no longer in any collection are unhidden
-      await reconcileHiddenFlags();
       result = updated;
     } else {
       const normalizedIds = uniqueStringArray(modelIds);
@@ -519,14 +523,11 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
       const newCol = { id: makeId(), name, description, modelIds: normalizedIds, groups: normalizedGroups, coverModelId, category, tags: Array.isArray(tags) ? Array.from(new Set(tags.filter(t => typeof t === 'string'))) : [], images: Array.isArray(images) ? images.filter(s => typeof s === 'string') : [], created: now, lastModified: now };
       cols.push(newCol);
       saveCollections(cols);
-      // Newly created collection: mark included models as hidden in their munchie files
       try {
-        unresolvedModelIds = await hideCollectionMembers(normalizedIds);
+        unresolvedModelIds = await recordMembers(normalizedIds);
       } catch (e) {
-        console.warn('Error while marking models hidden during collection creation:', e && e.message ? e.message : e);
+        console.warn('Error while checking new collection members:', e && e.message ? e.message : e);
       }
-      // After creation, also reconcile to unhide anything not in any collection
-      await reconcileHiddenFlags();
       result = newCol;
     }
     res.json({
@@ -547,13 +548,12 @@ app.post('/api/collections', oneAtATime(async (req, res) => {
 app.delete('/api/collections/:id', oneAtATime(async (req, res) => {
   try {
     const { id } = req.params;
+    ensureModelIndex();
     const cols = loadCollections();
     const idx = cols.findIndex(c => c.id === id);
     if (idx === -1) return res.status(404).json({ success: false, error: 'Not found' });
     const removed = cols.splice(idx, 1)[0];
     saveCollections(cols);
-    // After deletion, some models may no longer belong to any collection; unhide them
-    await reconcileHiddenFlags();
     res.json({ success: true, deleted: removed });
   } catch (e) {
     sendCollectionsError(res, e, 'Failed to delete collection');
@@ -886,7 +886,7 @@ app.post('/api/save-model', async (req, res) => {
     }
 
     // Remove filePath and other computed properties from incomingChanges to prevent them from being saved
-    const { filePath: _, modelUrl: __, ...cleanChanges } = incomingChanges;
+    const { filePath: _, modelUrl: __, inCollection: ___, ...cleanChanges } = incomingChanges;
 
     // Determine target type based on the resolved filePath (3MF vs STL munchie)
     const targetIsStlMunchie = typeof filePath === 'string' && /-stl-munchie\.json$/i.test(filePath);
@@ -1189,7 +1189,7 @@ app.get('/api/models', async (req, res) => {
       memberIds = collectionMemberIds(collectionId);
     }
     const models = modelQuery.sortModels(
-      modelQuery.filterModels(modelIndex.getAll(), req.query, memberIds),
+      modelQuery.filterModels(listedModels(), req.query, memberIds),
       sort
     );
 
@@ -1240,14 +1240,14 @@ app.get('/api/models', async (req, res) => {
 app.get('/api/models/meta', (req, res) => {
   try {
     ensureModelIndex();
-    const all = modelIndex.getAll();
+    const all = listedModels();
     const tagSet = new Set();
     let totalModels = all.length;
     let printedCount = 0;
     let hiddenCount = 0;
     for (const m of all) {
       if (m.isPrinted) printedCount++;
-      if (m.hidden) hiddenCount++;
+      if (m.hidden || m.inCollection) hiddenCount++;
       if (Array.isArray(m.tags)) {
         for (const t of m.tags) { if (t) tagSet.add(t); }
       }
@@ -2962,7 +2962,9 @@ app.post('/api/backup-munchie-files', async (req, res) => {
     res.setHeader('Content-Type', 'application/gzip');
     res.setHeader('Content-Disposition',
       `attachment; filename="munchie-backup-${timestamp.replace(/[:.]/g, '-').slice(0, 19)}.gz"`);
+    ensureModelIndex();
     const summary = await backupStore.createBackup({
+      hiddenIsManual: hiddenUpgrade.isDone(path.resolve(modelsDir)),
       modelsRoot: modelsDir,
       collectionsFile: collectionsFilePath,
       backupRoot: getBackupRoot(),
@@ -3007,6 +3009,30 @@ function restoreCollections(incoming, strategy, errors) {
   return counts;
 }
 
+// A backup from before membership was computed holds hidden=true on collection
+// members; give those sidecars the same treatment as the one-time upgrade.
+function applyRestoredHidden(root, results, hiddenIsManual) {
+  let members;
+  try {
+    members = new Set(loadCollections().flatMap(c => uniqueStringArray(c.modelIds)));
+  } catch {
+    return;
+  }
+  for (const { restoredPath } of hiddenIsManual ? [] : results.restored) {
+    try {
+      clearCollectionHidden(path.join(root, restoredPath), members);
+    } catch (e) {
+      results.errors.push({ originalPath: restoredPath, error: `Restored, but still marked hidden: ${e.message}` });
+    }
+  }
+  // What was just restored needs no further upgrade, also into an empty library
+  try {
+    hiddenUpgrade.run({ root, candidates: () => [], clear: () => null });
+  } catch (e) {
+    console.warn('[restore] Could not record the upgrade:', e.message);
+  }
+}
+
 /** `open` returns the backup's records; restore reads them twice. */
 async function runRestore(res, open, { strategy = 'hash-match', collectionsStrategy = 'merge' }) {
   const release = migration.acquire('restore');
@@ -3014,6 +3040,7 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
   const modelsDir = getAbsoluteModelsPath();
   try {
     const { computeMD5 } = require('./dist-backend/utils/threeMFToJson');
+    ensureModelIndex(); // the library as it is gets upgraded before the backup lands on it
     let results;
     try {
       results = await backupStore.restore({
@@ -3029,6 +3056,9 @@ async function runRestore(res, open, { strategy = 'hash-match', collectionsStrat
       // Also after a failure: some sidecars may already have been replaced
       try { await modelIndex.sync(modelsDir); } catch (e) { console.warn('[restore] Index update failed:', e.message); }
     }
+    const { hiddenIsManual, ...restored } = results;
+    results = restored;
+    applyRestoredHidden(path.resolve(modelsDir), results, hiddenIsManual);
     const summary = `Restored ${results.restored.length} files, skipped ${results.skipped.length}, ${results.errors.length} errors` +
       (results.missingImages.length ? `, ${results.missingImages.length} pictures missing` : '');
     res.json({
@@ -3273,6 +3303,7 @@ if (require.main === module) {
     const absoluteModelsPath = getAbsoluteModelsPath();
     modelIndex.configureCache(process.env.MUNCHIE_INDEX_CACHE || path.join(process.cwd(), 'data', 'index-cache.json'));
     modelIndex.loadIndex(absoluteModelsPath);
+    upgradeLibrary();
   } catch (e) {
     console.warn('[startup] Failed to build model index:', e.message);
   }

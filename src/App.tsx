@@ -135,7 +135,7 @@ function AppContent() {
       scopedModels = scopedModels.filter((model) => allowedIds.has(model.id));
     }
 
-    return applyFiltersToModels(scopedModels, filters);
+    return applyFiltersToModels(scopedModels, filters, { keepCollectionMembers: currentView === 'collection-view' });
   };
 
   // --- Model data ---
@@ -173,7 +173,7 @@ function AppContent() {
       // Neither is offered by the sidebar in a collection view
       fileType: lastFilters.fileType?.toLowerCase() === 'collections' ? 'all' : lastFilters.fileType,
       collectionId: 'all',
-    });
+    }, { keepCollectionMembers: true });
     return sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none') as Model[];
   }, [memberList.data, memberList.isCurrent, lastFilters]);
   const visibleModels = currentView === 'collection-view' ? filteredMembers : pageModels;
@@ -399,7 +399,7 @@ function AppContent() {
       }
     }
 
-    patchModels(model => (model.id === withThumbnail.id ? withThumbnail : model));
+    patchModels(model => (model.id === withThumbnail.id ? { ...withThumbnail, inCollection: model.inCollection } : model));
     setSelectedModel(withThumbnail);
 
     // Refresh server tags in case tags were added/removed
@@ -900,7 +900,7 @@ function AppContent() {
     setCurrentView('collection-view');
     setIsDrawerOpen(false);
     setCollectionReturnView(returnView);
-    // Collection members are hidden, so show hidden ones here
+    // Show models hidden by hand here too
     resetFilters({ showHidden: true });
   };
   const refreshCollections = async () => {
@@ -917,7 +917,7 @@ function AppContent() {
       } else {
         setCollectionsError(data?.error || 'Failed to load collections');
       }
-      // Also refresh models so any hidden flags updated by collection creation are reflected in UI
+      // Also reload the models: who is a member decides what the grid shows
       return await reloadLibrary();
     } catch (e) {
       // Reported rather than swallowed: callers such as the upload dialog need to

@@ -33,9 +33,9 @@ function filterModels(models, query, memberIds) {
     const members = new Set(memberIds);
     tests.push(m => members.has(m.id));
   }
-  // Hidden models are included unless the caller opts out: collection members
-  // are hidden, and the client needs them for collection views and covers.
-  if (showHidden === 'false') tests.push(m => !m.hidden);
+  // Models hidden by hand and collection members are included unless the caller
+  // opts out: the client needs members for collection views and covers.
+  if (showHidden === 'false') tests.push(m => !m.hidden && !m.inCollection);
   if (showMissingImages === 'true') tests.push(m => !m.hasImages);
 
   // search — matches name or tags

@@ -55,7 +55,7 @@ function parseCollections(collectionsFile) {
  * Stream a backup to `output`.
  * @returns counts, plus the files that could not be included
  */
-async function createBackup({ modelsRoot, collectionsFile, backupRoot, output, timestamp = new Date().toISOString() }) {
+async function createBackup({ modelsRoot, collectionsFile, backupRoot, output, hiddenIsManual = false, timestamp = new Date().toISOString() }) {
   const summary = { files: 0, media: 0, collections: 0, unreadable: [], missingMedia: [] };
   const mediaDir = mediaStore.getMediaDir(modelsRoot);
   const referenced = new Set();
@@ -119,7 +119,8 @@ async function createBackup({ modelsRoot, collectionsFile, backupRoot, output, t
       separator = ',\n';
     }
 
-    const tail = { collections, unreadable: summary.unreadable, missingMedia: summary.missingMedia };
+    // hiddenIsManual: `hidden` in these sidecars was not written by collections
+    const tail = { collections, hiddenIsManual, unreadable: summary.unreadable, missingMedia: summary.missingMedia };
     yield `\n],${JSON.stringify(tail).slice(1)}\n`;
   }
 
@@ -152,7 +153,7 @@ function* recordsOf(backup) {
   if (!backup || !Array.isArray(backup.files)) throw new InvalidBackup('Invalid backup structure');
   for (const entry of backup.files) yield { type: 'file', entry };
   for (const entry of Array.isArray(backup.media) ? backup.media : []) yield { type: 'media', entry };
-  yield { type: 'end', collections: backup.collections };
+  yield { type: 'end', collections: backup.collections, hiddenIsManual: backup.hiddenIsManual === true };
 }
 
 class InvalidBackup extends Error {}
@@ -186,7 +187,7 @@ async function* fileRecords(file) {
       } else if (line.startsWith('],')) {
         const tail = JSON.parse(`{${line.slice(2)}`);
         complete = true;
-        yield { type: 'end', collections: tail.collections };
+        yield { type: 'end', collections: tail.collections, hiddenIsManual: tail.hiddenIsManual === true };
       } else if (line) {
         yield { type: section, entry: JSON.parse(line.endsWith(',') ? line.slice(0, -1) : line) };
       }
@@ -388,6 +389,7 @@ async function restore({ open, modelsRoot, collectionsFile, backupRoot, strategy
         }
       } else {
         collections = record.collections;
+        results.hiddenIsManual = record.hiddenIsManual === true;
       }
     }
 

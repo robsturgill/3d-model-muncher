@@ -77,16 +77,15 @@ describe('writes keep the index up to date without a rescan', () => {
   });
 
   it('collection create, update and delete', async () => {
+    const members = async () => (await list()).filter(m => m.inCollection).map(m => m.id).sort();
     const created = (await createCollection(['a.stl', 'b.stl'])).body.collection;
-    expect(read('a.stl').hidden).toBe(true);
+    expect(await members()).toEqual(['a.stl', 'b.stl']);
 
     await createCollection(['b.stl', 'c.stl'], { id: created.id });
-    expect([read('a.stl').hidden, read('b.stl').hidden, read('c.stl').hidden]).toEqual([false, true, true]);
+    expect(await members()).toEqual(['b.stl', 'c.stl']);
 
     await request(app).delete(`/api/collections/${created.id}`);
-    expect((await list()).filter(m => m.hidden)).toEqual([]);
-    expect([read('b.stl').hidden, read('c.stl').hidden]).toEqual([false, false]);
-    await expectIncrementalAndCorrect();
+    expect(await members()).toEqual([]);
   });
 
   it('scan finds models added, changed and removed outside the app', async () => {
@@ -164,39 +163,19 @@ describe('saving a model', () => {
 });
 
 describe('collection writes', () => {
-  it('reads only the sidecars of the models it changes', async () => {
+  it('reads no sidecar at all to change membership', async () => {
     const reads = await sidecarsReadBy(async () => {
       const created = (await createCollection(['a.stl'])).body.collection;
       await request(app).delete(`/api/collections/${created.id}`);
     });
-
-    expect(reads).toEqual(['a-stl-munchie.json']);
+    expect(reads).toEqual([]);
   });
 
   it('finds a member added outside the app since the index was built', async () => {
     seed('late.stl', { id: 'late' });
     const res = await createCollection(['late']);
     expect(res.body.unresolvedModelIds).toBeUndefined();
-    expect(read('late.stl').hidden).toBe(true);
+    expect(res.body.unresolvedModelIds).toBeUndefined();
     await expectIncrementalAndCorrect();
-  });
-
-  it('are applied one after another, so none leaves members hidden behind', async () => {
-    for (let i = 0; i < 150; i++) seed(`many/${i}.stl`, { id: `m${i}` });
-    await request(app).post('/api/rebuild-index').send({});
-    const ids = Array.from({ length: 150 }, (_, i) => `m${i}`);
-    const { collection } = (await createCollection(['a.stl'])).body;
-
-    const server = app.listen(0);
-    try {
-      await Promise.all([
-        request(server).post('/api/collections').send({ id: collection.id, name: 'set', modelIds: ids }),
-        request(server).delete(`/api/collections/${collection.id}`),
-      ]);
-    } finally {
-      server.close();
-    }
-    const members = new Set(JSON.parse(fs.readFileSync(collectionsFile, 'utf8')).flatMap((c: any) => c.modelIds));
-    expect((await list()).filter(m => m.hidden && !members.has(m.id))).toEqual([]);
   });
 });

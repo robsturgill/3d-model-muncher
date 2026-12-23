@@ -199,12 +199,12 @@ describe('sidecars that share an id', () => {
   it('keeps a collection member its id after the other one is deleted', async () => {
     const second = (await byPath())[SECOND];
     await request(app).post('/api/collections').send({ name: 'Set', modelIds: [second] });
-    expect(readSidecar(SECOND)).toMatchObject({ id: second, hidden: true });
+    expect(readSidecar(SECOND).id).toBe(second);
 
     await request(app).delete('/api/models/delete').send({ modelIds: ['part'], fileTypes: ['json', 'stl'] });
     expect(await ids()).toEqual([second]);
     expect(readCollections()[0].modelIds).toEqual([second]);
-    expect((await list())[0].hidden).toBe(true);
+    expect((await list())[0].inCollection).toBe(true);
   });
 
   it('keeps both ids when regenerating by path', async () => {
@@ -257,18 +257,20 @@ describe('collections with members the index has not seen', () => {
     seed('late.stl', { id: 'late' });
   });
 
-  it('hides them when a collection is created', async () => {
+  const isMember = async (id: string) => (await list()).find(m => m.id === id)?.inCollection;
+
+  it('finds them when a collection is created', async () => {
     const res = await request(app).post('/api/collections').send({ name: 'Set', modelIds: ['late'] });
     expect(res.body.unresolvedModelIds).toBeUndefined();
-    expect(readSidecar('late.stl').hidden).toBe(true);
+    expect(await isMember('late')).toBe(true);
   });
 
-  it('hides them when they are added to a collection', async () => {
+  it('finds them when they are added to a collection', async () => {
     const created = await request(app).post('/api/collections').send({ name: 'Set', modelIds: [] });
     seed('later.stl', { id: 'later' });
     await request(app).post('/api/collections')
       .send({ id: created.body.collection.id, name: 'Set', modelIds: ['later'] });
-    expect(readSidecar('later.stl').hidden).toBe(true);
+    expect(await isMember('later')).toBe(true);
   });
 
   it('reports ids that match no model instead of dropping them quietly', async () => {
@@ -276,6 +278,6 @@ describe('collections with members the index has not seen', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.collection.modelIds).toEqual(['a', 'ghost']);
     expect(res.body.unresolvedModelIds).toEqual(['ghost']);
-    expect(readSidecar('a.stl').hidden).toBe(true);
+    expect(await isMember('a')).toBe(true);
   });
 });

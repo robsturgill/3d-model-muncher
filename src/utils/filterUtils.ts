@@ -12,11 +12,16 @@ export interface FilterState {
   showMissingImages: boolean;
 }
 
-export const applyFiltersToModels = (modelsToFilter: Model[], filters: FilterState) => {
+export const applyFiltersToModels = (
+  modelsToFilter: Model[],
+  filters: FilterState,
+  // Inside a collection its members are what is being looked at
+  { keepCollectionMembers = false } = {}
+) => {
   let filtered = modelsToFilter;
 
   if (!filters.showHidden) {
-    filtered = filtered.filter(model => !model.hidden);
+    filtered = filtered.filter(model => !model.hidden && (keepCollectionMembers || !model.inCollection));
   }
 
   if (filters.showMissingImages) {

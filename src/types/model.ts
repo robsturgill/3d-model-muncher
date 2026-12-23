@@ -22,7 +22,10 @@ export interface Model {
   notes?: string;
   source?: string;
   price?: number;
+  // Hidden by hand ("Hide model from view")
   hidden?: boolean;
+  // Set in model lists only, never stored: in some collection, so not in the main grid
+  inCollection?: boolean;
   // List of user-provided related files (relative paths). Example: "prints/part-supports.zip"
   related_files?: string[];
   // Structured user-provided data. The first element is used for user edits such as

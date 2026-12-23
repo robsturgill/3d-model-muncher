@@ -49,7 +49,8 @@ const names = (models: any[]) => models.map(m => m.name);
 describe('GET /api/models query parameters', () => {
   it('filters by collection, combined with the other filters', async () => {
     expect(names(await get('collectionId=col-1&sort=name_asc'))).toEqual(['Charlie', 'Delta']);
-    expect(names(await get('collectionId=col-1&showHidden=false'))).toEqual(['Delta']);
+    // members are not part of the main grid, whichever filter selects them
+    expect(await get('collectionId=col-1&showHidden=false')).toEqual([]);
     expect(await get('collectionId=nope')).toEqual([]);
   });
 
