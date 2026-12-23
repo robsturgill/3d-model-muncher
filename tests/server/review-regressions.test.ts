@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import crypto from 'crypto';
 import fs from 'fs';
@@ -196,6 +196,20 @@ it('loads a sidecar whose name contains two dots, but not one outside the librar
   expect((await load('Vase..final-stl-munchie.json')).status).toBe(200);
   expect((await load('../Vase..final-stl-munchie.json')).status).toBe(400);
   expect((await load('a\\..\\..\\x.json')).status).toBe(400);
+});
+
+it('keeps using the cache where the volume ignores letter case', async () => {
+  seed('u.stl');
+  fs.renameSync(path.join(tmp.root, 'u.stl'), path.join(tmp.root, 'u.STL'));
+  const realExists = fs.existsSync;
+  const spy = vi.spyOn(require('fs'), 'existsSync').mockImplementation((p: any) =>
+    realExists(p) || realExists(String(p).replace(/\.stl$/, '.STL')));
+  try {
+    modelIndex.buildIndex(tmp.root);
+    expect((await modelIndex.sync(tmp.root)).read).toBe(0);
+  } finally {
+    spy.mockRestore();
+  }
 });
 
 describe('while a restore or an undo is rewriting the library', () => {

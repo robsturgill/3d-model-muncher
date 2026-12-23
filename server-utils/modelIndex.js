@@ -298,8 +298,12 @@ function modelFileName(names, sidecarName) {
 
 const listedAs = (entry) => (entry ? path.basename(entry.filePath) : false);
 
-function isUnchanged(state, stat, modelPresent) {
-  return !!state && !!stat && state.mtimeMs === stat.mtimeMs && state.size === stat.size && state.listed === modelPresent;
+function isUnchanged(file, state, stat, modelPresent) {
+  if (!state || !stat || state.mtimeMs !== stat.mtimeMs || state.size !== stat.size) return false;
+  if (state.listed === modelPresent) return true;
+  // A case-insensitive volume finds x.STL under the name x.stl: still the same file
+  return !!state.listed && !!modelPresent && state.listed.toLowerCase() === modelPresent.toLowerCase() &&
+    fs.existsSync(path.join(path.dirname(file), state.listed));
 }
 
 /**
@@ -356,7 +360,7 @@ function fill(cached) {
     if (!stat) return;
     const record = cached.get(file);
     cached.delete(file);
-    if (record && isUnchanged(record.state, stat, modelPresent)) {
+    if (record && isUnchanged(file, record.state, stat, modelPresent)) {
       known.set(file, record.state);
       if (record.entry) attach(file, record.entry);
       stats.reused++;
@@ -515,7 +519,7 @@ async function sync(absoluteModelsPath, { force = false, yieldNow = makeYielder(
   const visited = new Set();
   const steps = walk(modelsRoot, (file, modelPresent) => {
     visited.add(file);
-    if (!force && isUnchanged(known.get(file), statOf(file), modelPresent)) return;
+    if (!force && isUnchanged(file, known.get(file), statOf(file), modelPresent)) return;
     refresh(file);
     stats.read++;
   });
