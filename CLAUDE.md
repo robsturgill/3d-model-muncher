@@ -133,6 +133,7 @@ The `id` stored in a sidecar is kept as-is, so existing API clients and `collect
 Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regeneration:
 - **Preserved (user data):** `tags`, `isPrinted`, `printTime`, `filamentUsed`, `category`, `notes`, `license`, `hidden`, `source`, `price`, `related_files`, `gcodeData`, `userDefined`
 - **Refreshed from file:** thumbnails, name, designer, dimensions, print settings (for `.3mf` only)
+- **Known limitation:** the thumbnail choice and `userDefined.imageOrder` refer to pictures by position (`parsed:N`). If regenerate reads a different set of pictures from the file than the old sidecar held, the same positions can show different pictures; re-pick them in the UI.
 
 ### Print Settings Ownership
 
