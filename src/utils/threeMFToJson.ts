@@ -339,7 +339,7 @@ export async function parseSTL(filePath: string, id: string, precomputedHash?: s
   };
 
   // Use filename as name for STL files
-  const fileName = path.basename(filePath, '.stl');
+  const fileName = path.basename(filePath).replace(/\.stl$/i, '');
   metadata.name = fileName;
   
   // Set the model URL (relative to models directory)

@@ -60,4 +60,15 @@ describe('regenerate and scan on a library with upper-case .STL files', () => {
     expect([...res.body.orphanMunchies].sort()).toEqual(['only3mf-stl-munchie.json', 'onlystl-munchie.json']);
   });
 
+  it('leaves the .STL ending out of a name taken from the file', async () => {
+    const sidecar = path.join(tmp.root, 'Noname-stl-munchie.json');
+    fs.writeFileSync(path.join(tmp.root, 'Noname.STL'), 'solid Noname');
+    writeJson(sidecar, { id: 'Noname' });
+
+    const res = await request(app).post('/api/regenerate-munchie-files').send({ modelIds: ['Noname'] });
+
+    expect(res.body.errors).toEqual([]);
+    expect(JSON.parse(fs.readFileSync(sidecar, 'utf8')).name).toBe('Noname');
+  });
+
 });
