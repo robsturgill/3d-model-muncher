@@ -51,6 +51,7 @@ import { RendererPool } from "../utils/rendererPool";
 import { AlertCircle } from "lucide-react";
 import TagsInput from "./TagsInput";
 import { BulkSaveProgress, type BulkSaveStatus } from "./BulkSaveProgress";
+import { BULK_SAVE_TIMEOUT_MS } from "../constants/bulkSave";
 import { runWithConcurrency } from "../utils/runWithConcurrency";
 
 /** Saves in flight at once: under the browser's per-host limit, so the app stays usable. */
@@ -61,6 +62,9 @@ interface SaveItem {
   model: Model;
   edit: () => Model;
 }
+
+/** Marks a save that Cancel cut off, which is not a failure. */
+const STOPPED = new Error('Stopped');
 
 interface SaveRun {
   items: SaveItem[];
@@ -181,6 +185,9 @@ export function BulkEditDrawer({
   const savingRef = useRef(false);
   const cancelSaveRef = useRef(false);
   const retryRef = useRef<SaveRun | null>(null);
+  /** Save requests that have not been answered yet, so that Cancel can abort them */
+  const inFlightRef = useRef(new Set<AbortController>());
+  const abortSaves = () => inFlightRef.current.forEach(controller => controller.abort());
   const [isGeneratingImages, setIsGeneratingImages] = useState(false);
   const [closeRequestedWhileGenerating, setCloseRequestedWhileGenerating] = useState(false);
   const [generateProgress, setGenerateProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
@@ -462,11 +469,17 @@ export function BulkEditDrawer({
     
     console.debug(`[BulkEdit] Saving model ${edited.name} with changes:`, changes);
     
+    // A save that is never answered must not hold up the rest
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, BULK_SAVE_TIMEOUT_MS);
+    inFlightRef.current.add(controller);
     try {
       const response = await fetch('/api/save-model', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(changes)
+        body: JSON.stringify(changes),
+        signal: controller.signal,
       });
       // A proxy or crashed server may answer with something other than JSON
       const result = await response.json().catch(() => null);
@@ -478,7 +491,13 @@ export function BulkEditDrawer({
       return result;
     } catch (err) {
       console.error(`[BulkEdit] Failed to save model ${edited.name} to file:`, err);
+      if (controller.signal.aborted) {
+        return { success: false, timedOut, cancelled: !timedOut, error: timedOut ? 'timed out' : 'cancelled' } as any;
+      }
       return { success: false, error: err instanceof Error ? err.message : String(err) } as any;
+    } finally {
+      clearTimeout(timer);
+      inFlightRef.current.delete(controller);
     }
   };
 
@@ -589,7 +608,7 @@ export function BulkEditDrawer({
         modelForParent = saveResult.refreshedModel as Model;
       }
       if (saveResult?.success) savedModels.push(modelForParent);
-      else notSaved++;
+      else if (!saveResult?.cancelled) notSaved++;
       setGenerateProgress({ current: i + 1, total: toProcess.length });
     }
 
@@ -619,21 +638,30 @@ export function BulkEditDrawer({
     cancelSaveRef.current = false;
     const status: BulkSaveStatus = {
       running: true, cancelRequested: false, total, saved: savedBefore,
-      failed: [], failedCount: 0, remaining: items.length,
+      failed: [], failedCount: 0, remaining: items.length, unanswered: 0,
     };
     setSaveStatus(status);
 
     const savedModels: Model[] = [];
-    const { failed, notStarted } = await runWithConcurrency(items, SAVE_CONCURRENCY, async ({ model, edit }) => {
+    let stopped = 0;
+    let timedOut = 0;
+    const results = await runWithConcurrency(items, SAVE_CONCURRENCY, async ({ model, edit }) => {
       const updated = edit();
       const result = await saveModelToFile(updated, model);
+      if (result?.cancelled) {
+        stopped++;
+        throw STOPPED;
+      }
+      if (result?.timedOut) timedOut++;
       if (!result?.success) throw new Error(result?.error || 'Failed to save model');
       // The sidecar path is only for the request; listings keep the model file's path
       savedModels.push({ ...updated, filePath: model.filePath });
     }, {
       shouldStop: () => cancelSaveRef.current,
-      onProgress: (ok, bad) => setSaveStatus(prev => prev && { ...prev, saved: savedBefore + ok, failedCount: bad }),
+      onProgress: (ok, bad) => setSaveStatus(prev => prev && { ...prev, saved: savedBefore + ok, failedCount: bad - stopped }),
     });
+    const failed = results.failed.filter(f => f.error !== STOPPED);
+    const unsent = [...results.failed.filter(f => f.error === STOPPED).map(f => f.item), ...results.notStarted];
 
     // Merge what did save into the parent without re-reading the whole library
     try {
@@ -646,7 +674,7 @@ export function BulkEditDrawer({
     }
 
     const saved = savedBefore + savedModels.length;
-    const remaining = [...failed.map(f => f.item), ...notStarted];
+    const remaining = [...failed.map(f => f.item), ...unsent];
     retryRef.current = remaining.length > 0 ? { ...run, items: remaining, savedBefore: saved } : null;
     setSaveStatus({
       running: false, cancelRequested: false, total, saved,
@@ -657,13 +685,14 @@ export function BulkEditDrawer({
       })),
       failedCount: failed.length,
       remaining: remaining.length,
+      unanswered: stopped + timedOut,
     });
 
     if (remaining.length === 0) {
       if (run.regenerated) onClearSelections?.();
       onBulkUpdate(run.updates, total);
       onClose();
-    } else if (notStarted.length > 0) {
+    } else if (unsent.length > 0) {
       toast(`Stopped: ${saved} of ${total} saved`, { description: `${remaining.length} models were not saved` });
     } else {
       toast(`${saved} saved, ${failed.length} failed`, { description: 'See the list for the reasons' });
@@ -690,6 +719,7 @@ export function BulkEditDrawer({
   const handleCancelSave = () => {
     cancelSaveRef.current = true;
     setSaveStatus(prev => prev && { ...prev, cancelRequested: true });
+    abortSaves();
   };
 
   const handleRetry = () => startSaving(async () => {
@@ -1850,6 +1880,7 @@ export function BulkEditDrawer({
                         onClick={() => {
                           cancelImageGenerationRef.current = true;
                           setCancelRequested(true);
+                          abortSaves();
                         }}
                         disabled={cancelRequested}
                         size="sm"

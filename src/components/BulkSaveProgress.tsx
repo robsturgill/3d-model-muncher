@@ -17,6 +17,8 @@ export interface BulkSaveStatus {
   failedCount: number;
   /** Models still to be saved once a run has ended (failed or never sent). */
   remaining: number;
+  /** Saves aborted by Cancel or a timeout: the server may have written them anyway. */
+  unanswered: number;
 }
 
 interface BulkSaveProgressProps {
@@ -27,7 +29,7 @@ interface BulkSaveProgressProps {
 }
 
 export function BulkSaveProgress({ status, onCancel, onRetry, onClose }: BulkSaveProgressProps) {
-  const { running, cancelRequested, total, saved, failed, failedCount, remaining } = status;
+  const { running, cancelRequested, total, saved, failed, failedCount, remaining, unanswered } = status;
   const done = saved + failedCount;
   const unsent = remaining - failedCount;
 
@@ -67,6 +69,12 @@ export function BulkSaveProgress({ status, onCancel, onRetry, onClose }: BulkSav
       )}
       {!running && unsent > 0 && failedCount > 0 && (
         <p className="text-sm text-muted-foreground">{failedCount} of those failed.</p>
+      )}
+      {!running && unanswered > 0 && (
+        <p className="text-sm text-muted-foreground">
+          {unanswered === 1 ? '1 save was' : `${unanswered} saves were`} stopped before the server answered and may
+          still have been written. Saving {unanswered === 1 ? 'it' : 'them'} again is safe.
+        </p>
       )}
 
       <div className="flex justify-end gap-2">

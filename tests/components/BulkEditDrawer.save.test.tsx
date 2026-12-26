@@ -6,6 +6,8 @@ import { BulkEditDrawer } from '../../src/components/BulkEditDrawer';
 import type { Model } from '../../src/types/model';
 import { RendererPool } from '../../src/utils/rendererPool';
 
+import { BULK_SAVE_TIMEOUT_MS } from '../../src/constants/bulkSave';
+
 vi.mock('sonner', () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }) }));
 
 const makeModel = (i: number) => ({
@@ -19,7 +21,7 @@ const makeModel = (i: number) => ({
   hidden: false,
 }) as unknown as Model;
 
-interface Call { body: any; ok: () => Promise<void>; fail: (error?: string) => Promise<void>; drop: () => Promise<void> }
+interface Call { body: any; signal?: AbortSignal | null; ok: () => Promise<void>; fail: (error?: string) => Promise<void>; drop: () => Promise<void> }
 let calls: Call[];
 let answered: number;
 let peak: number;
@@ -35,8 +37,11 @@ beforeEach(() => {
   vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
     peak = Math.max(peak, ++open);
     const settle = (finish: () => void) => act(async () => { open--; finish(); await new Promise(r => setTimeout(r, 0)); });
+    // As the real fetch does, an aborted request rejects
+    init.signal?.addEventListener('abort', () => { open--; reject(new DOMException('The operation was aborted.', 'AbortError')); });
     calls.push({
       body: JSON.parse(String(init.body)),
+      signal: init.signal,
       ok: () => settle(() => resolve({ ok: true, status: 200, json: async () => ({ success: true }) })),
       fail: (error = 'disk full') => settle(() => resolve({ ok: false, status: 500, json: async () => ({ success: false, error }) })),
       drop: () => settle(() => reject(new TypeError('Failed to fetch'))),
@@ -211,26 +216,27 @@ describe('BulkEditDrawer saving', () => {
     expect(screen.getByText('new')).toBeInTheDocument();
   });
 
-  it('Cancel starts no further saves, says how many were saved, and can finish the rest', async () => {
+  it('Cancel aborts the saves in flight, starts no others, and can finish the rest', async () => {
     const { props } = setup(10);
     addTag('new');
     await save();
     await calls[0].ok();
-    answered = 1;
     await click('Cancel');
-    expect(screen.getByRole('button', { name: 'Cancelling...' })).toBeDisabled();
-    await answerAll();
 
     expect(calls).toHaveLength(5); // the first four, plus the one started by the first answer
-    expect(screen.getByText('Stopped. Saved 5 of 10, 5 not saved')).toBeInTheDocument();
-    expect(toast).toHaveBeenCalledWith('Stopped: 5 of 10 saved', expect.anything());
+    expect(calls.slice(1).every(c => c.signal?.aborted)).toBe(true);
+    expect(screen.getByText('Stopped. Saved 1 of 10, 9 not saved')).toBeInTheDocument();
+    expect(screen.getByText('4 saves were stopped before the server answered and may still have been written. Saving them again is safe.')).toBeInTheDocument();
+    expect(screen.queryByText(/failed/)).not.toBeInTheDocument();
+    expect(toast).toHaveBeenCalledWith('Stopped: 1 of 10 saved', expect.anything());
     expect(props.onBulkUpdate).not.toHaveBeenCalled();
     expect(props.onClose).not.toHaveBeenCalled();
-    expect(props.onBulkSaved.mock.calls[0][0]).toHaveLength(5);
+    expect(props.onBulkSaved.mock.calls[0][0]).toHaveLength(1);
 
-    await click('Save remaining (5)');
+    answered = 5;
+    await click('Save remaining (9)');
     await answerAll();
-    expect(calls.map(c => c.body.id).sort()).toEqual(Array.from({ length: 10 }, (_, i) => `m${i}`).sort());
+    expect(calls.slice(5).map(c => c.body.id).sort()).toEqual(Array.from({ length: 9 }, (_, i) => `m${i + 1}`));
     await waitFor(() => expect(props.onBulkUpdate).toHaveBeenCalledTimes(1));
   });
 
@@ -287,6 +293,55 @@ describe('BulkEditDrawer saving', () => {
     await save();
     view.unmount();
     expect(unload()).toBe(false);
+  });
+});
+
+describe('BulkEditDrawer saves that get no answer', () => {
+  const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  beforeEach(() => { vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true }); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('gives up on a save after the timeout, lists it and can retry it', async () => {
+    const { props } = setup(3);
+    addTag('new');
+    await save();
+    await calls[0].ok();
+    await calls[2].ok();
+    await wait(BULK_SAVE_TIMEOUT_MS - 1000);
+    expect(screen.getByText('Saving 2 of 3')).toBeInTheDocument();
+    await wait(1000);
+
+    expect(calls[1].signal?.aborted).toBe(true);
+    expect(screen.getByText('Saved 2 of 3, 1 failed')).toBeInTheDocument();
+    expect(screen.getByText('timed out')).toBeInTheDocument();
+    expect(screen.getByText(/may still have been written/)).toBeInTheDocument();
+    answered = 3;
+    await click('Retry failed (1)');
+    await answerAll();
+    expect(calls[3].body).toEqual(calls[1].body);
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+  });
+
+  it('says timed out when the reply stops half way', async () => {
+    setup(1);
+    addTag('new');
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => ({
+      ok: true,
+      status: 200,
+      json: () => new Promise((_resolve, reject) => init.signal!.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')))),
+    })));
+    await save();
+    await wait(BULK_SAVE_TIMEOUT_MS);
+    expect(screen.getByText('timed out')).toBeInTheDocument();
+  });
+
+  it('leaves no timer behind for a save that was answered', async () => {
+    setup(1);
+    addTag('new');
+    await save();
+    await calls[0].ok();
+    await wait(BULK_SAVE_TIMEOUT_MS);
+    expect(calls[0].signal?.aborted).toBe(false);
   });
 });
 
@@ -380,6 +435,19 @@ describe('BulkEditDrawer regenerate and generate images', () => {
     await waitFor(() => expect(props.onClose).toHaveBeenCalled());
     expect(onClearSelections).toHaveBeenCalledTimes(1);
     expect(calls).toHaveLength(0);
+  });
+
+  it('Cancel aborts the generated image being saved', async () => {
+    vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
+    const { props } = setup(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Images' }));
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Generate Images' })[1]); });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await click('Cancel');
+    expect(calls[0].signal?.aborted).toBe(true);
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(calls).toHaveLength(1);
+    expect(toast.error).not.toHaveBeenCalled();
   });
 
   it('does not report generated images that failed to save', async () => {

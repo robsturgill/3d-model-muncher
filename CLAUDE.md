@@ -147,6 +147,7 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 
 - Each model's edit is worked out as it is saved (`SaveItem.edit`), from what was chosen when Save was pressed, so progress shows at once and a retry repeats the same change. Keep per-model work linear in the selection.
 - `onBulkSaved(saved, { keepSelection: true })` merges what did save; `onBulkUpdate(updates, count)` (success toast, selection cleared) is called only when every model has been saved.
+- A save not answered within `BULK_SAVE_TIMEOUT_MS` (`src/constants/bulkSave.ts`) is aborted and listed as `timed out`. Cancel aborts the requests in flight. Aborted saves may have reached disk; sending them again is safe.
 - Failed or cancelled saves keep the selection. Nothing is persisted across a reload, so the browser warns before the tab is closed while saving.
 
 ### G-code Integration
