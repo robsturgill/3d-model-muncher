@@ -3201,7 +3201,7 @@ app.delete('/api/models/delete', notWhileRewriting, async (req, res) => {
             console.log(`File does not exist: ${fileInfo.path}`);
           }
         } catch (err) {
-          console.error(`Error deleting file ${fileInfo.path}:`, err.message);
+          console.error('Error deleting file %s:', fileInfo.path, err.message);
           errors.push({ modelId, type: fileInfo.type, error: err.message });
         }
       }

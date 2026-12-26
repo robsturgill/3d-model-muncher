@@ -287,7 +287,7 @@ function readEntry(munchieJsonPath) {
     return null;
   } catch (e) {
     if (e.code !== 'ENOENT') {
-      console.error(`[modelIndex] Error reading ${munchieJsonPath}:`, e.message);
+      console.error('[modelIndex] Error reading %s:', munchieJsonPath, e.message);
       brokenByPath.set(munchieJsonPath, e instanceof SyntaxError ? `not valid JSON: ${e.message}` : e.message);
     }
     return null;
