@@ -49,9 +49,9 @@ export function triggerDownload(url: string | undefined | null, e?: MouseEvent, 
   const fileName = typeof downloadName === 'string' && downloadName ? downloadName : extractFileName(resolved);
   // No debug logging here in normal operation — caller should pass a clean basename.
   const link = document.createElement('a');
-  // Guard against javascript: scheme to prevent XSS via href
-  if (/^javascript:/i.test(resolved)) return;
-  link.href = encodeModelUrl(resolved);
+  // normalizeModelPath only returns addresses below /models/. encodeURI covers
+  // the path, `%` included, but not `#` or `?`. Spaces are put back as they were.
+  link.href = encodeURI(resolved).replace(/%20/g, ' ').replace(/#/g, '%23').replace(/\?/g, '%3F');
   link.download = fileName;
   document.body.appendChild(link);
   link.click();
