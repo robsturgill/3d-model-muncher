@@ -72,6 +72,34 @@ describe('ModelDetailsDrawer collection actions', () => {
   });
 });
 
+describe('ModelDetailsDrawer related files', () => {
+  const related = { ...mockModel, related_files: ['sub/S-#02 (100%).stl'] };
+  const escaped = '/models/sub/S-%2302 (100%25)-stl-munchie.json';
+  const answer = { ok: true, json: () => Promise.resolve({ success: true, collections: [] }) };
+
+  it('checks for the metadata of a file with # or % at the escaped address', async () => {
+    render(<ModelDetailsDrawer {...baseProps} model={related} />);
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(escaped, { method: 'HEAD', cache: 'no-store' });
+    });
+  });
+
+  it('uses the same address when it has to fall back to GET', async () => {
+    // @ts-ignore
+    global.fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'HEAD') throw new Error('HEAD not allowed');
+      return answer;
+    });
+
+    render(<ModelDetailsDrawer {...baseProps} model={related} />);
+
+    await waitFor(() => {
+      expect(global.fetch).toHaveBeenCalledWith(escaped, { method: 'GET', cache: 'no-store' });
+    });
+  });
+});
+
 describe('ModelDetailsDrawer save failure', () => {
   it('says why the save failed and keeps the edit open', async () => {
     vi.spyOn(console, 'debug').mockImplementation(() => {});
