@@ -110,7 +110,25 @@ describe('BulkEditDrawer saving', () => {
     expect(bar).toHaveAttribute('aria-valuenow', '25');
   });
 
-  it('reports success only after the last save has finished', async () => {
+  it('keeps the heading a heading, and announces progress only every tenth and at the end', async () => {
+    setup(40);
+    addTag('new');
+    await save();
+    expect(screen.getByRole('heading', { name: 'Saving 0 of 40' })).toBeInTheDocument();
+    const status = screen.getByRole('status');
+    expect(status).toHaveClass('sr-only');
+    const heard = [status.textContent];
+    const listen = () => { if (status.textContent !== heard[heard.length - 1]) heard.push(status.textContent); };
+    await answerAll(async (call, i) => { await (i === 39 ? call.fail() : call.ok()); listen(); });
+    expect(heard).toEqual([
+      'Saving 40 models',
+      ...[10, 20, 30, 40, 50, 60, 70, 80, 90].map(p => `Saving: ${p}% done`),
+      'Saving finished. Saved 39 of 40, 1 failed',
+    ]);
+    expect(screen.getByRole('heading', { name: 'Saved 39 of 40, 1 failed' })).toBeInTheDocument();
+  });
+
+  it("reports success only after the last save has finished", async () => {
     const { props } = setup(6);
     addTag('new');
     await save();

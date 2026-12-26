@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { RefreshCw, AlertCircle } from "lucide-react";
 import { Button } from "./ui/button";
 import { Progress } from "./ui/progress";
@@ -38,9 +39,19 @@ export function BulkSaveProgress({ status, onCancel, onRetry, onClose }: BulkSav
         ? `Stopped. Saved ${saved} of ${total}, ${remaining} not saved`
         : `Saved ${saved} of ${total}, ${failedCount} failed`;
 
+  // Screen readers hear the start, each further tenth and the end, not every save.
+  // Filled in after mounting: a live region that appears with its text is often not read.
+  const tenth = total ? Math.min(9, Math.floor((done / total) * 10)) : 0;
+  const message = !running
+    ? `Saving finished. ${heading}`
+    : tenth === 0 ? `Saving ${total} models` : `Saving: ${tenth * 10}% done`;
+  const [announcement, setAnnouncement] = useState('');
+  useEffect(() => setAnnouncement(message), [message]);
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-4 px-6 pb-6">
-      <h3 className="font-semibold text-lg text-card-foreground flex items-center gap-2" role="status">
+      <p role="status" className="sr-only">{announcement}</p>
+      <h3 className="font-semibold text-lg text-card-foreground flex items-center gap-2">
         {running
           ? <RefreshCw className="h-5 w-5 animate-spin" />
           : remaining > 0 && <AlertCircle className="h-5 w-5 text-destructive" />}
