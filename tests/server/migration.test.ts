@@ -399,6 +399,24 @@ describe('rollback', () => {
     expect(sidecars()).toEqual(original);
   });
 
+  // a folder moved out of the library and linked back is not written through
+  it.skipIf(process.platform === 'win32')('does not write through a folder that now leads outside', async () => {
+    seedLibrary();
+    await migrate();
+    const elsewhere = path.join(scratch, `moved-${run}`);
+    fs.renameSync(path.join(tmp.root, 'copy'), elsewhere);
+    fs.symlinkSync(elsewhere, path.join(tmp.root, 'copy'), 'junction');
+    const moved = snapshotTree(elsewhere);
+    try {
+      const res = await rollback();
+      expect(res.body.errors).toEqual([{ path: 'copy/a-stl-munchie.json', error: 'outside the models folder' }]);
+      expect(res.body.restored).toBe(2);
+      expect(snapshotTree(elsewhere)).toEqual(moved);
+    } finally {
+      fs.unlinkSync(path.join(tmp.root, 'copy'));
+    }
+  });
+
   it('does not bring back a sidecar deleted since', async () => {
     seedLibrary();
     await migrate();
