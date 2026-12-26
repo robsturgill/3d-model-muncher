@@ -5,6 +5,7 @@ import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader';
 // @ts-ignore
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
 import * as THREE from 'three';
+import { encodeModelUrl } from '../utils/downloadUtils';
 
 interface ModelMeshProps {
   modelUrl: string;
@@ -20,7 +21,7 @@ export function ModelMesh({ modelUrl, isWireframe, materialType = 'standard', cu
   const isSTL = fileExtension === 'stl';
   
   // Load the model with the appropriate loader
-  const modelData = useLoader(isSTL ? STLLoader : ThreeMFLoader, modelUrl);
+  const modelData = useLoader(isSTL ? STLLoader : ThreeMFLoader, encodeModelUrl(modelUrl));
   
   // For STL files, we need to wrap the geometry in a mesh with a material
   // For 3MF files, we get a Group object that can be used directly

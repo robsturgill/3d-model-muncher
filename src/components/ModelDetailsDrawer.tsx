@@ -26,7 +26,7 @@ import TagsInput from "./TagsInput";
 import { Download } from "lucide-react";
 import { toast } from 'sonner';
 import type { Collection } from "../types/collection";
-import { triggerDownload } from "../utils/downloadUtils";
+import { triggerDownload, encodeModelUrl } from "../utils/downloadUtils";
 import CollectionEditDrawer from "./CollectionEditDrawer";
 import { getValidCollectionCoverId } from "../utils/collectionCoverUtils";
 
@@ -241,7 +241,7 @@ export function ModelDetailsDrawer({
             map[idx] = false;
             return;
           }
-          const url = `/models/${candidate}`;
+          const url = encodeModelUrl(`/models/${candidate}`);
           // Try a HEAD first to minimize payload; fall back to GET if not allowed
           const resp = await fetch(url, { method: 'HEAD', cache: 'no-store' });
           map[idx] = resp.ok;
@@ -253,7 +253,7 @@ export function ModelDetailsDrawer({
               map[idx] = false;
               return;
             }
-            const resp2 = await fetch(`/models/${candidate}`, { method: 'GET', cache: 'no-store' });
+            const resp2 = await fetch(encodeModelUrl(`/models/${candidate}`), { method: 'GET', cache: 'no-store' });
             map[idx] = resp2.ok;
           } catch (e2) {
             map[idx] = false;
