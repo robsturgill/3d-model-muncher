@@ -99,6 +99,17 @@ describe('BulkEditDrawer saving', () => {
     expect(peak).toBe(4);
   });
 
+  it('gives the progress bar a name and a value', async () => {
+    setup(4);
+    addTag('new');
+    await save();
+    const bar = screen.getByRole('progressbar', { name: 'Bulk save progress' });
+    expect(bar).toHaveAttribute('aria-valuenow', '0');
+    await calls[0].ok();
+    answered = 1;
+    expect(bar).toHaveAttribute('aria-valuenow', '25');
+  });
+
   it('reports success only after the last save has finished', async () => {
     const { props } = setup(6);
     addTag('new');

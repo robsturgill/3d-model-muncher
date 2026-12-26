@@ -10,9 +10,12 @@ const Progress = React.forwardRef<
   React.ComponentPropsWithoutRef<typeof ProgressPrimitive.Root>
 >(({ className, value, ...props }, ref) => {
   const isIndeterminate = value === null || value === undefined;
+  const max = props.max ?? 100;
   return (
     <ProgressPrimitive.Root
       ref={ref}
+      // Radix rejects a value outside the range and would report it as unknown
+      value={isIndeterminate ? value : Math.min(max, Math.max(0, value))}
       className={cn(
         "relative h-2 w-full overflow-hidden rounded-full bg-primary/20",
         className

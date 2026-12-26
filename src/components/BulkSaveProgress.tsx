@@ -46,7 +46,7 @@ export function BulkSaveProgress({ status, onCancel, onRetry, onClose }: BulkSav
           : remaining > 0 && <AlertCircle className="h-5 w-5 text-destructive" />}
         {heading}
       </h3>
-      <Progress value={total ? (done / total) * 100 : 0} />
+      <Progress aria-label="Bulk save progress" value={total ? (done / total) * 100 : 0} />
 
       {running && (
         <p className="text-sm text-muted-foreground">
