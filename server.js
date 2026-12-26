@@ -1904,9 +1904,12 @@ app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) =>
             return '';
           };
 
-          const rebuiltOrder = [];
-          for (let i = 0; i < parsed.length; i++) rebuiltOrder.push(`parsed:${i}`);
-          for (let i = 0; i < userArr.length; i++) rebuiltOrder.push(`user:${i}`);
+          const available = [];
+          for (let i = 0; i < parsed.length; i++) available.push(`parsed:${i}`);
+          for (let i = 0; i < userArr.length; i++) available.push(`user:${i}`);
+          // The user's order first, then pictures it does not mention
+          const chosen = Array.isArray(currentData.userDefined?.imageOrder) ? currentData.userDefined.imageOrder : [];
+          const rebuiltOrder = [...new Set([...chosen.filter(d => available.includes(d)), ...available])];
 
           if (!mergedMetadata.userDefined || typeof mergedMetadata.userDefined !== 'object') mergedMetadata.userDefined = {};
           mergedMetadata.userDefined = { ...(mergedMetadata.userDefined || {}), imageOrder: rebuiltOrder };
