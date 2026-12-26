@@ -1671,10 +1671,9 @@ app.post('/api/scan-models', notWhileRewriting, async (req, res) => {
       try {
         await migrateAll((full) => {
           // compute expected model filename
-          const base = path.basename(full).replace(/-munchie\.json$/i, '').replace(/-stl-munchie\.json$/i, '');
-          const threeMfCandidate = path.join(path.dirname(full), base + '.3mf');
-          const stlCandidate = path.join(path.dirname(full), base + '.stl');
-          if (!fs.existsSync(threeMfCandidate) && !fs.existsSync(stlCandidate)) {
+          const base = path.basename(full).replace(/(-stl)?-munchie\.json$/i, '');
+          const candidates = ['.3mf', '.stl', '.STL'].map(ext => path.join(path.dirname(full), base + ext));
+          if (!candidates.some(candidate => fs.existsSync(candidate))) {
             orphanMunchies.push(path.relative(modelsDir, full).replace(/\\/g, '/'));
           }
         });
@@ -1786,6 +1785,11 @@ app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) =>
         const relativePath = path.relative(modelsDir, fullPath);
         if (fullPath.endsWith('-stl-munchie.json')) {
           model.filePath = relativePath.replace('-stl-munchie.json', '.stl');
+          // Linux and Docker tell `.STL` from `.stl`
+          if (!fs.existsSync(path.join(modelsDir, model.filePath))) {
+            const upper = model.filePath.replace(/\.stl$/, '.STL');
+            if (fs.existsSync(path.join(modelsDir, upper))) model.filePath = upper;
+          }
         } else {
           model.filePath = relativePath.replace('-munchie.json', '.3mf');
         }
