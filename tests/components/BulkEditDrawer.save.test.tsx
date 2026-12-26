@@ -566,6 +566,40 @@ describe('BulkEditDrawer regenerate and generate images', () => {
     expect(screen.getByRole('button', { name: 'Save remaining (1)' })).toBeInTheDocument();
   });
 
+  it.each([
+    [
+      'some models failed', 200,
+      { success: false, processed: 1, errors: [{ modelId: 'm1', error: 'Model file not found' }], message: 'Regenerated 1 munchie files with 1 errors' },
+      'Regenerated 1 munchie files with 1 errors. 1 failed, first: Model file not found',
+    ],
+    [
+      'the server failed', 500,
+      { success: false, message: 'Failed to regenerate munchie files.', error: 'disk full' },
+      'Failed to regenerate munchie files. disk full',
+    ],
+    ['the reply is not JSON', 502, null, 'The server answered 502'],
+  ])('says what went wrong and refreshes the grid when regeneration fails: %s', async (_name, status, reply, description) => {
+    const send = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) =>
+      url === '/api/regenerate-munchie-files'
+        ? Promise.resolve({ ok: status < 400, status, json: async () => { if (!reply) throw new SyntaxError('<'); return reply; } })
+        : send(url, init)));
+    const onRefresh = vi.fn(async () => {});
+    const onClearSelections = vi.fn();
+    const { props, view } = setup(2);
+    view.rerender(<BulkEditDrawer {...props} onRefresh={onRefresh} onClearSelections={onClearSelections} />);
+    addTag('new');
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerate Munchie Files' }));
+    await save();
+
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('Bulk edit failed', { description }));
+    expect(onRefresh).toHaveBeenCalledTimes(1);
+    // as before, nothing else is applied and the selection stays
+    expect(calls).toHaveLength(0);
+    expect(onClearSelections).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+  });
+
   it('does not report generated images that failed to save', async () => {
     vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
     vi.spyOn(console, 'warn').mockImplementation(() => {});

@@ -851,9 +851,18 @@ export function BulkEditDrawer({
             body: JSON.stringify({ modelIds })
           });
           
-          const result = await response.json();
-          if (!result.success) {
-            throw new Error(result.error || 'Failed to regenerate munchie files');
+          const result = await response.json().catch(() => null);
+          if (!result?.success) {
+            // Some may have been rewritten before or after the ones that failed
+            try {
+              await onRefresh?.();
+            } catch (err) {
+              console.error('Failed to update the list after regeneration:', err);
+            }
+            const errors: { error?: string }[] = result?.errors ?? [];
+            const detail = errors.length > 0 ? `${errors.length} failed, first: ${errors[0].error}` : result?.error;
+            const message = result?.message?.replace(/\.$/, '');
+            throw new Error([message, detail].filter(Boolean).join('. ') || `The server answered ${response.status}`);
           }
           
           console.log(`Regenerated ${result.processed} munchie files`);
