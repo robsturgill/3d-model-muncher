@@ -198,6 +198,19 @@ describe('BulkEditDrawer saving', () => {
     expect(props.onBulkSaved.mock.calls[1][0].map((m: Model) => m.id)).toEqual(['m1', 'm4']);
   });
 
+  it('shows where each failed model is, so namesakes can be told apart', async () => {
+    const { props, view } = setup(2);
+    const models = props.models.map((m, i) => ({ ...m, name: 'Vase', filePath: `${['old', 'new'][i]}/vase.3mf` }));
+    view.rerender(<BulkEditDrawer {...props} models={models} />);
+    addTag('new');
+    await save();
+    await answerAll(call => call.fail());
+    expect(screen.getAllByRole('listitem').map(li => li.textContent)).toEqual([
+      'Vaseold/vase.3mfdisk full',
+      'Vasenew/vase.3mfdisk full',
+    ]);
+  });
+
   it('keeps the failure list and the edit when the parent re-renders with fresh model objects', async () => {
     const { props, view } = setup(2);
     addTag('new');

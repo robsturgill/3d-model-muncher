@@ -210,6 +210,14 @@ export function BulkEditDrawer({
     return `${m.id}::${m.name}`;
   };
 
+  /** A line of the failure list. The path tells models with the same name apart. */
+  const failureRow = (model: Model, reason: string) => ({
+    id: uniqueKeyForModel(model),
+    name: model.name,
+    path: model.filePath || model.modelUrl || '',
+    reason,
+  });
+
   // Available licenses (centralized)
   const availableLicenses = LICENSES;
 
@@ -636,7 +644,7 @@ export function BulkEditDrawer({
       retryRef.current = { items: unsaved, total, savedBefore: savedModels.length, updates: {}, regenerated: false, generatedImages: true };
       setSaveStatus({
         running: false, cancelRequested: false, total, saved: savedModels.length,
-        failed: failed.map(({ item, reason }) => ({ id: uniqueKeyForModel(item.model), name: item.model.name, reason })),
+        failed: failed.map(({ item, reason }) => failureRow(item.model, reason)),
         failedCount: failed.length,
         remaining: unsaved.length,
         unanswered: stopped.length + timedOut,
@@ -707,11 +715,7 @@ export function BulkEditDrawer({
     retryRef.current = remaining.length > 0 ? { ...run, items: remaining, savedBefore: saved } : null;
     setSaveStatus({
       running: false, cancelRequested: false, total, saved,
-      failed: failed.map(({ item, error }) => ({
-        id: uniqueKeyForModel(item.model),
-        name: item.model.name,
-        reason: error instanceof Error ? error.message : String(error),
-      })),
+      failed: failed.map(({ item, error }) => failureRow(item.model, error instanceof Error ? error.message : String(error))),
       failedCount: failed.length,
       remaining: remaining.length,
       unanswered: stopped + timedOut,

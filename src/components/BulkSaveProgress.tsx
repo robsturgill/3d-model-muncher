@@ -13,7 +13,7 @@ export interface BulkSaveStatus {
   total: number;
   saved: number;
   /** Saves that failed in the current run. */
-  failed: { id: string; name: string; reason: string }[];
+  failed: { id: string; name: string; path: string; reason: string }[];
   failedCount: number;
   /** Models still to be saved once a run has ended (failed or never sent). */
   remaining: number;
@@ -100,6 +100,7 @@ export function BulkSaveProgress({ status, onCancel, onRetry, onClose }: BulkSav
             {failed.slice(0, LISTED_FAILURES).map((failure) => (
               <li key={failure.id} className="text-sm">
                 <div className="font-medium break-words">{failure.name}</div>
+                <div className="text-xs text-muted-foreground break-all">{failure.path}</div>
                 <div className="text-muted-foreground break-words">{failure.reason}</div>
               </li>
             ))}
