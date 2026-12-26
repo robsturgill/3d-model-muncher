@@ -17,7 +17,7 @@ const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
 const backupStore = require('./server-utils/backup');
-const { resolveInside } = require('./server-utils/safePath');
+const { resolveInside, isOversizedPath, isLink } = require('./server-utils/safePath');
 const { makeYielder, walkSidecars, copyFileAtomic } = require('./server-utils/fsUtils');
 
 const app = express();
@@ -823,6 +823,11 @@ function rewritingLibrary() {
   return ['restore', 'undoing the image conversion'].includes(migration.busy());
 }
 
+// Answered before anything else is done with such a path
+function pathTooLong(res) {
+  return res.status(400).json({ success: false, error: 'Path is too long' });
+}
+
 function notWhileRewriting(req, res, next) {
   return rewritingLibrary() ? libraryBusy(res) : next();
 }
@@ -1043,6 +1048,7 @@ app.post('/api/save-model', async (req, res) => {
     console.log('No filePath or id provided');
     return res.status(400).json({ success: false, error: 'No filePath or id provided' });
   }
+  if (isOversizedPath(filePath)) return pathTooLong(res);
 
   // A restore or undo would silently write over this save
   if (rewritingLibrary()) return libraryBusy(res);
@@ -2248,6 +2254,7 @@ app.post('/api/parse-gcode', upload.single('file'), async (req, res) => {
     if (!modelFilePath || typeof modelFilePath !== 'string') {
       return res.status(400).json({ success: false, error: 'modelFilePath is required' });
     }
+    if ([modelFilePath, modelFileUrl, gcodeFilePath].some(isOversizedPath)) return pathTooLong(res);
     
     if (!storageMode || !['parse-only', 'save-and-link'].includes(storageMode)) {
       return res.status(400).json({ success: false, error: 'storageMode must be "parse-only" or "save-and-link"' });
@@ -2463,6 +2470,7 @@ app.post('/api/create-model-folder', express.json(), (req, res) => {
   try {
     const { folder } = req.body || {};
     if (!folder || typeof folder !== 'string' || folder.trim() === '') return res.status(400).json({ success: false, error: 'No folder provided' });
+    if (isOversizedPath(folder)) return pathTooLong(res);
     // sanitize and validate: ensure folder is within modelsDir
     const modelsDir = getAbsoluteModelsPath();
     // Remove leading/trailing whitespace and slashes
@@ -2700,6 +2708,7 @@ app.post('/api/hash-check', async (req, res) => {
 app.get('/api/load-model', async (req, res) => {
   try {
     const { filePath, id } = req.query;
+    if (isOversizedPath(filePath)) return pathTooLong(res);
     const modelsDir = path.resolve(getModelsDirectory());
 
     // Fast path: use the in-memory index for id-based lookups
@@ -2860,6 +2869,7 @@ app.post('/api/verify-file', (req, res) => {
     if (!incomingPath || typeof incomingPath !== 'string') {
       return res.status(400).json({ success: false, error: 'Path required' });
     }
+    if (isOversizedPath(incomingPath)) return pathTooLong(res);
 
     // Basic normalization similar to other server helpers
     let s = incomingPath.trim();
@@ -2903,6 +2913,7 @@ app.get('/api/validate-3mf', async (req, res) => {
   if (!file) {
     return res.status(400).json({ error: 'File path required' });
   }
+  if (isOversizedPath(file)) return pathTooLong(res);
 
   try {
     const { parse3MF } = require('./dist-backend/utils/threeMFToJson');

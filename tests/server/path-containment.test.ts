@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import fs from 'fs';
 import path from 'path';
@@ -264,6 +264,105 @@ describe('endpoints refuse paths outside the models folder', () => {
     };
     await request(app).post('/api/restore-munchie-files').send({ backupData, strategy: 'path-match' });
     expect(outsideState()).toBe(before);
+  });
+});
+
+describe('the cost of a request path is bounded', () => {
+  const { resolveInside } = require('../../server-utils/safePath');
+  const deep = (segments: number) => 'b/'.repeat(segments) + 'c.json';
+
+  /** Calls made to the file system while `run` runs. */
+  function fsCalls(run: () => void): number {
+    const spies = (['statSync', 'lstatSync', 'realpathSync', 'existsSync'] as const).map((name) => vi.spyOn(fs, name));
+    try {
+      run();
+      return spies.reduce((total, spy) => total + spy.mock.calls.length, 0);
+    } finally {
+      spies.forEach((spy) => spy.mockRestore());
+    }
+  }
+
+  it.each([
+    ['too long', `${'n'.repeat(4090)}/c.json`],
+    ['too many segments', deep(256)],
+    ['too many backslash segments', 'b\\'.repeat(300)],
+    ['huge', deep(40000)],
+    ['huge but resolving to a short one', `${'a/../'.repeat(1000)}c.json`],
+  ])('refuses a path that is %s without touching the disk', (_how, name) => {
+    let result: unknown = 'not run';
+    expect(fsCalls(() => { result = resolveInside(root, name); })).toBe(0);
+    expect(result).toBeNull();
+  });
+
+  it('allows a path at the segment limit, and stops at the first folder that is missing', () => {
+    let result: unknown;
+    expect(fsCalls(() => { result = resolveInside(root, deep(255)); })).toBeLessThan(10);
+    expect(result).toBe(path.resolve(root, deep(255)));
+  });
+
+  it('counts the folders below the root only, however the path is written', () => {
+    for (const name of [deep(255), path.join(root, deep(255))]) {
+      expect(resolveInside(root, name)).toBe(path.resolve(root, deep(255)));
+    }
+    expect(resolveInside(root, path.join(root, deep(256)))).toBeNull();
+  });
+
+  it('looks at each existing folder of a deep path once', () => {
+    fs.mkdirSync(path.join(root, 'b/'.repeat(100)), { recursive: true });
+    const statSync = vi.spyOn(fs, 'statSync');
+    try {
+      expect(resolveInside(root, deep(100))).not.toBeNull();
+      expect(statSync.mock.calls.length).toBeLessThanOrEqual(101);
+    } finally {
+      statSync.mockRestore();
+    }
+  });
+
+  it('refuses when the real location of a folder cannot be read', () => {
+    const realpath = vi.spyOn(fs, 'realpathSync').mockImplementation(() => {
+      throw Object.assign(new Error('denied'), { code: 'EACCES' });
+    });
+    try {
+      expect(resolveInside(root, 'sub/in.stl')).toBeNull();
+    } finally {
+      realpath.mockRestore();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('refuses a folder that cannot be looked at', () => {
+    fs.symlinkSync(path.join(root, 'loop'), path.join(root, 'loop'));
+    for (const name of ['loop', 'loop/x.json']) expect(resolveInside(root, name)).toBeNull();
+  });
+
+  const absurd = 'b/'.repeat(40000) + 'c.json'; // about 80 KB
+
+  it.each([
+    ['verify-file', () => request(app).post('/api/verify-file').send({ path: absurd })],
+    ['load-model', () => request(app).get('/api/load-model').query({ filePath: deep(300) })],
+    ['save-model', () => request(app).post('/api/save-model').send({ filePath: absurd, notes: 'n' })],
+    ['validate-3mf', () => request(app).get('/api/validate-3mf').query({ file: deep(300) })],
+    ['create-model-folder', () => request(app).post('/api/create-model-folder').send({ folder: absurd })],
+    ['parse-gcode reading', () => request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('storageMode', 'parse-only').field('gcodeFilePath', absurd)],
+    ['parse-gcode saving', () => request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('modelFileUrl', absurd).field('storageMode', 'save-and-link')
+      .attach('file', Buffer.from('; g'), 'up.gcode')],
+  ])('%s answers 400 to an absurd path, quickly', async (_how, send) => {
+    const started = Date.now();
+    const res = await send();
+    expect(res.status).toBe(400);
+    expect(res.body.error).toMatch(/too long/i);
+    expect(Date.now() - started).toBeLessThan(2000);
+  });
+
+  it('routes that take a list report each absurd path', async () => {
+    const started = Date.now();
+    const deleted = await request(app).post('/api/delete-models').send({ files: [absurd, 'sub/in.stl'] });
+    expect(deleted.body.deleted).toEqual(['sub/in.stl']);
+    expect(deleted.body.errors).toHaveLength(1);
+    const regenerated = await request(app).post('/api/regenerate-munchie-files').send({ filePaths: [absurd] });
+    expect(regenerated.body.errors).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 });
 
