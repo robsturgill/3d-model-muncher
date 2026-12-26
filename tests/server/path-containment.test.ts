@@ -139,6 +139,12 @@ describe('endpoints refuse paths outside the models folder', () => {
     expect(outsideState()).toBe(before);
   });
 
+  it.each(['page.html', 'sub/script.svg', 'sub/in.gcode'])('save-model writes sidecars only: %s', async (filePath) => {
+    const res = await request(app).post('/api/save-model').send({ filePath, notes: '<script>alert(1)</script>' });
+    expect(res.status).toBe(400);
+    expect(fs.existsSync(path.join(root, filePath))).toBe(false);
+  });
+
   it.each(escapes('x.3mf'))('regenerate-munchie-files: %s', async (_how, filePath) => {
     const res = await request(app).post('/api/regenerate-munchie-files').send({ filePaths: [at(filePath)] });
     expect(res.body.processed).toBe(0);

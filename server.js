@@ -1112,6 +1112,10 @@ app.post('/api/save-model', async (req, res) => {
       console.warn('Attempt to save model outside models directory blocked:', absoluteFilePath);
       return res.status(403).json({ success: false, error: 'Access denied' });
     }
+    // Only sidecars are written here: the models folder is also served as-is
+    if (!/\.json$/i.test(checkedPath)) {
+      return res.status(400).json({ success: false, error: 'Only munchie JSON files can be saved' });
+    }
     absoluteFilePath = checkedPath;
     console.log('Resolved file path for saving:', absoluteFilePath);
 
