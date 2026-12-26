@@ -211,6 +211,42 @@ describe('BulkEditDrawer saving', () => {
     ]);
   });
 
+  it('starts one run however fast Save and Retry are clicked twice', async () => {
+    setup(10);
+    addTag('new');
+    const button = screen.getAllByRole('button', { name: 'Save Changes' })[0];
+    // both clicks land before React has rendered the disabled button
+    await act(async () => { fireEvent.click(button); fireEvent.click(button); });
+    expect(calls).toHaveLength(4);
+    await answerAll((call, i) => (i < 6 ? call.fail() : call.ok()));
+    expect(calls).toHaveLength(10);
+
+    const retry = screen.getByRole('button', { name: 'Retry failed (6)' });
+    await act(async () => { fireEvent.click(retry); fireEvent.click(retry); });
+    expect(calls).toHaveLength(14);
+  });
+
+  it('says what the server answered when the reply is not JSON', async () => {
+    setup(1);
+    addTag('new');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 502, json: async () => { throw new SyntaxError('Unexpected token <'); } })));
+    await save();
+    expect(screen.getByText('The server answered 502')).toBeInTheDocument();
+  });
+
+  it('lists the first 200 failures and counts the rest', async () => {
+    setup(203);
+    addTag('new');
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 500, json: async () => ({ success: false, error: 'disk full' }) })));
+    await save();
+    await waitFor(() => expect(screen.getByText('Saved 0 of 203, 203 failed')).toBeInTheDocument());
+    const rows = screen.getAllByRole('listitem');
+    expect(rows).toHaveLength(201);
+    expect(rows[199].textContent).toContain('Model 199');
+    expect(rows[200].textContent).toBe('and 3 more');
+    expect(screen.getByRole('button', { name: 'Retry failed (203)' })).toBeInTheDocument();
+  }, 30000);
+
   it('keeps the failure list and the edit when the parent re-renders with fresh model objects', async () => {
     const { props, view } = setup(2);
     addTag('new');
