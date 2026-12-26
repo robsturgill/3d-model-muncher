@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import request from 'supertest';
 import fs from 'fs';
 import path from 'path';
+import { zipSync } from 'fflate';
 import { createTempModelsDir, setServerModelDir, writeJson } from './helpers';
 
 const app = require('../../server');
@@ -17,6 +18,11 @@ let outside: string;
 
 const sidecar = (id: string, extra: object = {}) => ({ id, name: id, hash: `h-${id}`, fileSize: '0 MB', ...extra });
 const SECRET = 'do-not-leak';
+
+/** A .gcode.3mf: a zip holding one plate. */
+// (under jsdom fflate takes some byte arrays for folders; this form it reads)
+const gcodeArchive = () =>
+  Buffer.from(zipSync({ 'Metadata/plate_1.gcode': new Uint8Array(Buffer.from('; new gcode')) }));
 
 /** Names and contents of everything outside the models folder. */
 function outsideState(): string {
@@ -363,6 +369,52 @@ describe('the cost of a request path is bounded', () => {
     const regenerated = await request(app).post('/api/regenerate-munchie-files').send({ filePaths: [absurd] });
     expect(regenerated.body.errors).toHaveLength(1);
     expect(Date.now() - started).toBeLessThan(2000);
+  });
+});
+
+// Windows needs extra rights to link a file
+describe.skipIf(process.platform === 'win32')('save-and-link does not write through a linked file', () => {
+  const save = (upload: string, body: Buffer, overwrite: boolean) => {
+    const req = request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('modelFileUrl', '/models/sub/in.stl').field('storageMode', 'save-and-link');
+    if (overwrite) req.field('overwrite', 'true');
+    return req.attach('file', body, upload);
+  };
+  const text = Buffer.from('; new gcode');
+
+  it.each([
+    ['in.gcode', 'up.gcode', text],
+    ['in.gcode.3mf', 'up.gcode.3mf', gcodeArchive()],
+  ])('leading outside (%s)', async (target, upload, body) => {
+    fs.symlinkSync(path.join(outside, 'x.gcode'), path.join(root, 'sub', target));
+    for (const overwrite of [false, true]) {
+      const res = await save(upload, body, overwrite);
+      expect(res.body.error).toMatch(/link/);
+      expect(res.status).toBe(403);
+      expect(outsideState()).toBe(before);
+    }
+  });
+
+  it('leading nowhere yet', async () => {
+    fs.symlinkSync(path.join(outside, 'new.gcode'), path.join(root, 'sub', 'in.gcode'));
+    const res = await save('up.gcode', text, true);
+    expect(res.status).toBe(403);
+    expect(outsideState()).toBe(before);
+  });
+
+  it('leading to another file in the library', async () => {
+    fs.writeFileSync(path.join(root, 'other.gcode'), '; keep');
+    fs.symlinkSync(path.join(root, 'other.gcode'), path.join(root, 'sub', 'in.gcode'));
+    const res = await save('up.gcode', text, true);
+    expect(res.status).toBe(403);
+    expect(fs.readFileSync(path.join(root, 'other.gcode'), 'utf8')).toBe('; keep');
+  });
+
+  it('still overwrites an ordinary file', async () => {
+    fs.writeFileSync(path.join(root, 'sub', 'in.gcode'), '; old');
+    const res = await save('up.gcode', text, true);
+    expect(res.body.success).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'sub', 'in.gcode'), 'utf8')).toBe('; new gcode');
   });
 });
 

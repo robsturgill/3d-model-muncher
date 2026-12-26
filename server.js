@@ -2360,7 +2360,12 @@ app.post('/api/parse-gcode', upload.single('file'), async (req, res) => {
           ? '.gcode.3mf' 
           : '.gcode';
         
-        targetGcodePath = path.join(modelDir, `${modelBasename}${gcodeExtension}`);
+        // It is written in place, so it must not be a link: that would write
+        // whatever the link leads to
+        targetGcodePath = resolveInside(modelsDir, path.join(modelDir, `${modelBasename}${gcodeExtension}`));
+        if (!targetGcodePath || isLink(targetGcodePath)) {
+          return res.status(403).json({ success: false, error: 'Access denied: the G-code file is a link or is outside the models folder' });
+        }
         serverDebug('[G-code Save] Target G-code path:', targetGcodePath);
         
         // Check if file exists and overwrite not explicitly approved
