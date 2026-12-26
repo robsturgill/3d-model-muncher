@@ -44,4 +44,20 @@ describe('regenerate and scan on a library with upper-case .STL files', () => {
 
     expect(res.body.orphanMunchies).toEqual(['gone-stl-munchie.json']);
   });
+
+  it('reports a sidecar left behind when only the other kind of model remains', async () => {
+    // STL sidecar next to a 3MF, and 3MF sidecar next to an STL
+    fs.writeFileSync(path.join(tmp.root, 'only3mf.3mf'), 'x');
+    writeJson(path.join(tmp.root, 'only3mf-stl-munchie.json'), { id: 'a', name: 'a' });
+    addModel('onlystl', '.stl');
+    writeJson(path.join(tmp.root, 'onlystl-munchie.json'), { id: 'b', name: 'b' });
+    // A 3MF whose own name ends in -stl is not an orphan
+    fs.writeFileSync(path.join(tmp.root, 'part-stl.3mf'), 'x');
+    writeJson(path.join(tmp.root, 'part-stl-munchie.json'), { id: 'c', name: 'c' });
+
+    const res = await request(app).post('/api/scan-models').send({ fileType: 'stl' });
+
+    expect([...res.body.orphanMunchies].sort()).toEqual(['only3mf-stl-munchie.json', 'onlystl-munchie.json']);
+  });
+
 });

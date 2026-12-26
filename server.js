@@ -1671,9 +1671,12 @@ app.post('/api/scan-models', notWhileRewriting, async (req, res) => {
       try {
         await migrateAll((full) => {
           // compute expected model filename
-          const base = path.basename(full).replace(/(-stl)?-munchie\.json$/i, '');
-          const candidates = ['.3mf', '.stl', '.STL'].map(ext => path.join(path.dirname(full), base + ext));
-          if (!candidates.some(candidate => fs.existsSync(candidate))) {
+          const stem = path.basename(full).replace(/-munchie\.json$/i, '');
+          // "X-stl" belongs to X.stl, or to a 3MF that is itself named X-stl
+          const names = /-stl$/i.test(stem)
+            ? [`${stem.slice(0, -4)}.stl`, `${stem.slice(0, -4)}.STL`, `${stem}.3mf`]
+            : [`${stem}.3mf`];
+          if (!names.some(name => fs.existsSync(path.join(path.dirname(full), name)))) {
             orphanMunchies.push(path.relative(modelsDir, full).replace(/\\/g, '/'));
           }
         });
