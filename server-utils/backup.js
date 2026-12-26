@@ -88,7 +88,7 @@ async function createBackup({ modelsRoot, collectionsFile, backupRoot, output, t
           size: Buffer.byteLength(text, 'utf8'),
         });
       } catch (e) {
-        console.error(`[backup] Cannot include ${file}:`, e.message);
+        console.error('[backup] Cannot include %s:', file, e.message);
         summary.unreadable.push(relativePath);
         continue;
       }
@@ -288,7 +288,7 @@ async function planTargets(files, modelsRoot, strategy, computeMD5) {
   const hashOf = (file) => {
     if (!hashes.has(file)) {
       let hash = null;
-      try { hash = computeMD5(file); } catch (e) { console.warn(`[restore] Cannot hash ${file}:`, e.message); }
+      try { hash = computeMD5(file); } catch (e) { console.warn('[restore] Cannot hash %s:', file, e.message); }
       hashes.set(file, hash);
     }
     return hashes.get(file);

@@ -345,7 +345,7 @@ function* walk(directory, visit) {
   try {
     dirents = fs.readdirSync(directory, { withFileTypes: true });
   } catch (e) {
-    console.warn(`[modelIndex] Unable to read directory ${directory}:`, e.message);
+    console.warn('[modelIndex] Unable to read directory %s:', directory, e.message);
     return;
   }
 

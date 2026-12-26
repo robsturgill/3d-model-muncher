@@ -2522,12 +2522,12 @@ app.get('/api/munchie-files', (req, res) => {
             result.push(item);
           } catch (e) {
             // skip unreadable or invalid files
-            console.error(`Error reading file ${fullPath}:`, e);
+            console.error('Error reading file %s:', fullPath, e);
           }
         }
       }
     } catch (e) {
-      console.error(`Error scanning directory ${dir}:`, e);
+      console.error('Error scanning directory %s:', dir, e);
     }
   }
 
@@ -2989,7 +2989,7 @@ async function getAllModels(modelsDirectory) {
           
           models.push(model);
         } catch (error) {
-          console.error(`Error reading model file ${fullPath}:`, error);
+          console.error('Error reading model file %s:', fullPath, error);
         }
       }
     }
@@ -3108,7 +3108,7 @@ app.delete('/api/models/delete', notWhileRewriting, async (req, res) => {
             
             allModels.push(model);
           } catch (error) {
-            console.error(`Error reading model file ${fullPath}:`, error);
+            console.error('Error reading model file %s:', fullPath, error);
           }
         }
       }
