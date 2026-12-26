@@ -290,6 +290,57 @@ describe('BulkEditDrawer saving', () => {
   });
 });
 
+describe('BulkEditDrawer related files', () => {
+  const tickRelated = () => fireEvent.click(screen.getByRole('button', { name: 'Related Files' }));
+
+  it('saves the same related files, hidden flags and tags for each model', async () => {
+    const { props, view } = setup(4);
+    const models = props.models.map((m, i) => (i === 2 ? { ...m, filePath: 'lib/m2.stl', modelUrl: '/models/lib/m2.stl' } : m));
+    view.rerender(<BulkEditDrawer {...props} models={models} />);
+    addTag('new');
+    tickRelated();
+    // leave Model 3 out of the group, make Model 1 the primary and hide the others
+    fireEvent.click(screen.getByText('Model 3', { selector: 'span.text-sm' }).previousElementSibling!);
+    fireEvent.click(screen.getByRole('button', { name: 'Model 1' }));
+    fireEvent.click(screen.getByText('Hide all other models (only primary remains visible)'));
+    await save();
+    await answerAll();
+    const [a, b, c] = ['/lib/m0.3mf', '/lib/m1.3mf', '/lib/m2.stl'];
+    expect(calls.map(call => call.body)).toEqual([
+      { id: 'm0', filePath: 'lib/m0-munchie.json', tags: ['own0', 'shared', 'new'], related_files: [b, c], hidden: true },
+      { id: 'm1', filePath: 'lib/m1-munchie.json', tags: ['own1', 'shared', 'new'], related_files: [a, c] },
+      { id: 'm2', filePath: 'lib/m2-stl-munchie.json', tags: ['own2', 'shared', 'new'], related_files: [a, b], hidden: true },
+      { id: 'm3', filePath: 'lib/m3-munchie.json', tags: ['own3', 'shared', 'new'], related_files: [a, b, c] },
+    ]);
+  });
+
+  it('works out each edit as it is saved, not all of them before the first request', async () => {
+    const count = 60;
+    const { props, view } = setup(count);
+    let reads = 0;
+    let atFirstRequest = -1;
+    const models = props.models.map(m => {
+      const url = m.modelUrl;
+      return Object.defineProperty({ ...m }, 'modelUrl', { enumerable: true, get: () => { reads++; return url; } });
+    });
+    view.rerender(<BulkEditDrawer {...props} models={models} />);
+    tickRelated();
+    const send = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) => {
+      if (atFirstRequest < 0) atFirstRequest = reads;
+      return send(url, init);
+    }));
+    reads = 0;
+    await save();
+    // one pass over the selection, not one for every pair of models
+    expect(atFirstRequest).toBeGreaterThan(0);
+    expect(atFirstRequest).toBeLessThan(count * 20);
+    await answerAll();
+    expect(calls).toHaveLength(count);
+    expect(calls[59].body.related_files).toHaveLength(59);
+  });
+});
+
 describe('BulkEditDrawer regenerate and generate images', () => {
   /** Regeneration answers at once; saves stay under the test's control. */
   function answerRegenerate() {

@@ -56,10 +56,10 @@ import { runWithConcurrency } from "../utils/runWithConcurrency";
 /** Saves in flight at once: under the browser's per-host limit, so the app stays usable. */
 const SAVE_CONCURRENCY = 4;
 
-/** One model's save, worked out when Save was pressed so that a retry repeats the same edit. */
+/** One model's save. `edit` gives the same result each time, so a retry repeats the change. */
 interface SaveItem {
   model: Model;
-  updated: Model;
+  edit: () => Model;
 }
 
 interface SaveRun {
@@ -624,7 +624,8 @@ export function BulkEditDrawer({
     setSaveStatus(status);
 
     const savedModels: Model[] = [];
-    const { failed, notStarted } = await runWithConcurrency(items, SAVE_CONCURRENCY, async ({ model, updated }) => {
+    const { failed, notStarted } = await runWithConcurrency(items, SAVE_CONCURRENCY, async ({ model, edit }) => {
+      const updated = edit();
       const result = await saveModelToFile(updated, model);
       if (!result?.success) throw new Error(result?.error || 'Failed to save model');
       // The sidecar path is only for the request; listings keep the model file's path
@@ -820,10 +821,21 @@ export function BulkEditDrawer({
         }
       }
 
-      // Work out every model's edit first, then save them
+      // Each model's edit is worked out as it is saved, so progress shows at once
+      // however large the selection. It reads only what was captured here, so a
+      // retry repeats the same change.
       console.debug(`[BulkEdit] Processing ${models.length} models for bulk save`);
 
-      const items: SaveItem[] = models.map((model) => {
+      // Related files name other models in the selection: index it once
+      const byKey = new Map<string, Model>();
+      if (fieldSelection.relatedFiles) {
+        for (const m of models) {
+          const key = uniqueKeyForModel(m);
+          if (!byKey.has(key)) byKey.set(key, m);
+        }
+      }
+
+      const editFor = (model: Model): Model => {
         // Ensure filePath is present for saving - convert to JSON file path
         let jsonFilePath;
         if (model.filePath) {
@@ -905,7 +917,7 @@ export function BulkEditDrawer({
             .filter((key) => key !== uniqueKeyForModel(model))
             .map((key) => {
               // Resolve the model by matching its unique key
-              const m = models.find((x) => uniqueKeyForModel(x) === key);
+              const m = byKey.get(key);
               let url = m?.modelUrl || '';
               // Normalize: strip leading configured modelDirectory (default 'models/')
               // so related_files are stored relative to the models directory.
@@ -986,8 +998,9 @@ export function BulkEditDrawer({
           };
         }
 
-        return { model, updated: updatedModel as Model };
-      });
+        return updatedModel as Model;
+      };
+      const items: SaveItem[] = models.map((model) => ({ model, edit: () => editFor(model) }));
 
       await runSaves({
         items,
