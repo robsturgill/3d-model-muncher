@@ -2466,7 +2466,8 @@ app.post('/api/create-model-folder', express.json(), (req, res) => {
     // sanitize and validate: ensure folder is within modelsDir
     const modelsDir = getAbsoluteModelsPath();
     // Remove leading/trailing whitespace and slashes
-    const candidate = folder.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    // (split rather than a trailing-slash regex, which backtracks on long input)
+    const candidate = folder.trim().replace(/\\/g, '/').split('/').filter(Boolean).join('/');
     const target = resolveInside(modelsDir, candidate, { allowRoot: true });
     if (!target) {
       return res.status(400).json({ success: false, error: 'Invalid folder path' });
