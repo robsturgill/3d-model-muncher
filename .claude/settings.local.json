@@ -9,9 +9,7 @@
       "Bash(npm audit:*)",
       "Bash(npm test:*)",
       "Bash(gh issue:*)",
-      "WebFetch(domain:api.github.com)",
-      "Bash(npx tsc:*)",
-      "Bash(npx vite:*)"
+      "WebFetch(domain:api.github.com)"
     ]
   }
 }
