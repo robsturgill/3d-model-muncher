@@ -638,48 +638,8 @@ function AppContent() {
     }
   };
 
-  const handleBulkUpdateModels = (updatedModelsData: Partial<Model> & { bulkTagChanges?: { add: string[]; remove: string[] } }) => {
-    const selected = new Set(selectedModelIds);
-    patchModels(model => {
-      if (selected.has(model.id)) {
-        let updatedModel = { ...model };
-
-        // Handle regular field updates
-        Object.keys(updatedModelsData).forEach(key => {
-          if (key !== 'bulkTagChanges' && updatedModelsData[key as keyof Model] !== undefined) {
-            (updatedModel as any)[key] = updatedModelsData[key as keyof Model];
-          }
-        });
-
-        // Handle special tag operations
-        if (updatedModelsData.bulkTagChanges) {
-          const { add, remove } = updatedModelsData.bulkTagChanges;
-          
-          // Start with current tags, ensure it's an array
-          let newTags = [...(updatedModel.tags || [])];
-          
-          // Remove specified tags
-          if (remove && remove.length > 0) {
-            newTags = newTags.filter(tag => !remove.includes(tag));
-          }
-          
-          // Add new tags (avoiding duplicates)
-          if (add && add.length > 0) {
-            add.forEach(tag => {
-              if (!newTags.includes(tag)) {
-                newTags.push(tag);
-              }
-            });
-          }
-          
-          updatedModel.tags = newTags;
-        }
-
-        return updatedModel;
-      }
-      return model;
-    });
-
+  // Every selected model has been saved (handleBulkSavedModels has merged them)
+  const handleBulkUpdateModels = (updatedModelsData: Partial<Model> & { bulkTagChanges?: { add: string[]; remove: string[] } }, count: number) => {
     // Clear selections and exit selection mode
     setSelectedModelIds([]);
     setIsSelectionMode(false);
@@ -701,19 +661,22 @@ function AppContent() {
 
     const changeText = changes.length > 0 ? ` (${changes.join(', ')})` : '';
 
-    toast(`Updated ${selectedModelIds.length} models`, {
+    toast(`Updated ${count} models`, {
       description: `Bulk changes have been applied successfully${changeText}`
     });
   };
 
   // Merge exact updated models returned from BulkEditDrawer to avoid a full re-fetch.
-  const handleBulkSavedModels = (updatedModels: Model[]) => {
+  const handleBulkSavedModels = (updatedModels: Model[], options?: { keepSelection?: boolean }) => {
     if (!updatedModels || updatedModels.length === 0) return;
 
     const updatedMap = new Map(updatedModels.map(m => [m.id, m]));
 
     patchModels(m => updatedMap.has(m.id) ? { ...m, ...(updatedMap.get(m.id) as Model) } : m);
     void meta.reload();
+
+    // A bulk save that is partly done leaves the selection for a retry
+    if (options?.keepSelection) return;
 
     // Clear selection mode and bulk edit drawer
     setSelectedModelIds([]);

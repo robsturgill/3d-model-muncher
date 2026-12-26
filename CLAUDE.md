@@ -141,6 +141,14 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - **`.stl` files:** `printSettings` are user-managed and persist across saves and regenerate. UI inputs are shown and editable.
 - **BulkEditDrawer:** Print settings only apply to STL selections; blank inputs mean "no change."
 
+### Bulk Edit Saving
+
+`BulkEditDrawer` saves one `/api/save-model` request per model, 4 at a time (`src/utils/runWithConcurrency.ts`), and stays open showing progress (`BulkSaveProgress`).
+
+- Each model's edit is worked out before the first request, so a retry repeats the same change.
+- `onBulkSaved(saved, { keepSelection: true })` merges what did save; `onBulkUpdate(updates, count)` (success toast, selection cleared) is called only when every model has been saved.
+- Failed or cancelled saves keep the selection. Nothing is persisted across a reload, so the browser warns before the tab is closed while saving.
+
 ### G-code Integration
 
 - Storage modes: `parse-only` (default, no file saved) or `save-and-link` (saves file and adds to `related_files`).

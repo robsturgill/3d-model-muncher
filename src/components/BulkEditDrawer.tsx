@@ -1,4 +1,5 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
+import { toast } from "sonner";
 import { Model } from "../types/model";
 import { Category } from "../types/category";
 import {
@@ -49,16 +50,37 @@ import { ImagePlus } from "lucide-react";
 import { RendererPool } from "../utils/rendererPool";
 import { AlertCircle } from "lucide-react";
 import TagsInput from "./TagsInput";
+import { BulkSaveProgress, type BulkSaveStatus } from "./BulkSaveProgress";
+import { runWithConcurrency } from "../utils/runWithConcurrency";
+
+/** Saves in flight at once: under the browser's per-host limit, so the app stays usable. */
+const SAVE_CONCURRENCY = 4;
+
+/** One model's save, worked out when Save was pressed so that a retry repeats the same edit. */
+interface SaveItem {
+  model: Model;
+  updated: Model;
+}
+
+interface SaveRun {
+  items: SaveItem[];
+  total: number;
+  savedBefore: number;
+  updates: Partial<Model>;
+  regenerated: boolean;
+}
 
 interface BulkEditDrawerProps {
   models: Model[];
   isOpen: boolean;
   onClose: () => void;
-  onBulkUpdate: (updates: Partial<Model>) => void;
+  // Called once, only after every selected model has been saved
+  onBulkUpdate: (updates: Partial<Model>, count: number) => void;
   onRefresh?: () => Promise<void>;
   // Optional callback to provide the exact updated models after saving. If provided,
   // the parent can merge them into its state without a full re-fetch.
-  onBulkSaved?: (updatedModels: Model[]) => void;
+  // keepSelection: the save is not over (or did not fully succeed), so merge only.
+  onBulkSaved?: (updatedModels: Model[], options?: { keepSelection?: boolean }) => void;
   // Optional per-model updater (same shape as ModelDetailsDrawer) to allow updating a single model
   // in the parent state immediately after it's saved.
   onModelUpdate?: (model: Model) => void;
@@ -155,6 +177,10 @@ export function BulkEditDrawer({
     });
   // Tags add UI now handled via shared TagsInput
   const [isSaving, setIsSaving] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<BulkSaveStatus | null>(null);
+  const savingRef = useRef(false);
+  const cancelSaveRef = useRef(false);
+  const retryRef = useRef<SaveRun | null>(null);
   const [isGeneratingImages, setIsGeneratingImages] = useState(false);
   const [closeRequestedWhileGenerating, setCloseRequestedWhileGenerating] = useState(false);
   const [generateProgress, setGenerateProgress] = useState<{ current: number; total: number }>({ current: 0, total: 0 });
@@ -253,10 +279,30 @@ export function BulkEditDrawer({
     return Array.from(allTags).sort();
   };
 
-  const commonValues = getCommonValues();
-  const allTags = getAllTags();
+  // Not needed, and costly over a large selection, while progress is showing
+  const commonValues = saveStatus ? {} as any : getCommonValues();
+  const allTags = saveStatus ? [] : getAllTags();
 
-  // Reset state when models change or drawer opens
+  // The parent hands in a new array on every render, so compare what is in it
+  const selectionKey = useMemo(() => models.map(uniqueKeyForModel).join('\n'), [models]);
+
+  // A closed drawer starts over; isSaving, because a successful run closes it before finishing
+  useEffect(() => {
+    if (!isOpen && !isSaving) setSaveStatus(null);
+  }, [isOpen, isSaving]);
+
+  // Saving carries on only while the tab is open
+  useEffect(() => {
+    if (!isSaving && !isGeneratingImages) return;
+    const warn = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [isSaving, isGeneratingImages]);
+
+  // Reset state when the selection changes or the drawer opens
   useEffect(() => {
     if (isOpen) {
       setEditState({
@@ -294,7 +340,7 @@ export function BulkEditDrawer({
       cancelImageGenerationRef.current = false;
       setCancelRequested(false);
     }
-  }, [isOpen, models]);
+  }, [isOpen, selectionKey]);
 
   const handleFieldToggle = (field: keyof FieldSelection) => {
     setFieldSelection((prev) => ({
@@ -422,16 +468,17 @@ export function BulkEditDrawer({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(changes)
       });
-      const result = await response.json();
+      // A proxy or crashed server may answer with something other than JSON
+      const result = await response.json().catch(() => null);
       console.debug(`[BulkEdit] Save result for ${edited.name}:`, result);
-      if (!result.success) {
-        throw new Error(result.error || 'Failed to save model');
+      if (!result?.success) {
+        throw new Error(result?.error || `The server answered ${response.status}`);
       }
       // Return the server result so callers can use the authoritative refreshed model
       return result;
     } catch (err) {
       console.error(`[BulkEdit] Failed to save model ${edited.name} to file:`, err);
-      return { success: false, error: String(err) } as any;
+      return { success: false, error: err instanceof Error ? err.message : String(err) } as any;
     }
   };
 
@@ -490,6 +537,7 @@ export function BulkEditDrawer({
     setGenerateProgress({ current: 0, total: toProcess.length });
 
     const savedModels: Model[] = [];
+    let notSaved = 0;
     for (let i = 0; i < toProcess.length; i++) {
       // Check if user requested cancellation
       if (cancelImageGenerationRef.current) {
@@ -540,12 +588,16 @@ export function BulkEditDrawer({
       if (saveResult && saveResult.success && saveResult.refreshedModel) {
         modelForParent = saveResult.refreshedModel as Model;
       }
-      savedModels.push(modelForParent);
+      if (saveResult?.success) savedModels.push(modelForParent);
+      else notSaved++;
       setGenerateProgress({ current: i + 1, total: toProcess.length });
     }
 
     setIsGeneratingImages(false);
     setFieldSelection(prev => ({ ...prev, generateImages: false }));
+    if (notSaved > 0) {
+      toast.error(`${notSaved} generated image${notSaved > 1 ? 's' : ''} could not be saved`);
+    }
 
     // If the user requested close while generation ran, or cancelled, close now
     if (closeRequestedWhileGenerating || cancelImageGenerationRef.current) {
@@ -562,10 +614,88 @@ export function BulkEditDrawer({
     return savedModels;
   };
 
-  const handleSave = async () => {
-    setIsSaving(true);
-    
+  const runSaves = async (run: SaveRun) => {
+    const { items, total, savedBefore } = run;
+    cancelSaveRef.current = false;
+    const status: BulkSaveStatus = {
+      running: true, cancelRequested: false, total, saved: savedBefore,
+      failed: [], failedCount: 0, remaining: items.length,
+    };
+    setSaveStatus(status);
+
+    const savedModels: Model[] = [];
+    const { failed, notStarted } = await runWithConcurrency(items, SAVE_CONCURRENCY, async ({ model, updated }) => {
+      const result = await saveModelToFile(updated, model);
+      if (!result?.success) throw new Error(result?.error || 'Failed to save model');
+      // The sidecar path is only for the request; listings keep the model file's path
+      savedModels.push({ ...updated, filePath: model.filePath });
+    }, {
+      shouldStop: () => cancelSaveRef.current,
+      onProgress: (ok, bad) => setSaveStatus(prev => prev && { ...prev, saved: savedBefore + ok, failedCount: bad }),
+    });
+
+    // Merge what did save into the parent without re-reading the whole library
     try {
+      if (onBulkSaved) onBulkSaved(savedModels, { keepSelection: true });
+      else if (onRefresh) await onRefresh();
+      // Regeneration rewrote the files, so what was merged may be out of date
+      if (run.regenerated && onRefresh) await onRefresh();
+    } catch (err) {
+      console.error('Failed to update the list after bulk save:', err);
+    }
+
+    const saved = savedBefore + savedModels.length;
+    const remaining = [...failed.map(f => f.item), ...notStarted];
+    retryRef.current = remaining.length > 0 ? { ...run, items: remaining, savedBefore: saved } : null;
+    setSaveStatus({
+      running: false, cancelRequested: false, total, saved,
+      failed: failed.map(({ item, error }) => ({
+        id: uniqueKeyForModel(item.model),
+        name: item.model.name,
+        reason: error instanceof Error ? error.message : String(error),
+      })),
+      failedCount: failed.length,
+      remaining: remaining.length,
+    });
+
+    if (remaining.length === 0) {
+      if (run.regenerated) onClearSelections?.();
+      onBulkUpdate(run.updates, total);
+      onClose();
+    } else if (notStarted.length > 0) {
+      toast(`Stopped: ${saved} of ${total} saved`, { description: `${remaining.length} models were not saved` });
+    } else {
+      toast(`${saved} saved, ${failed.length} failed`, { description: 'See the list for the reasons' });
+    }
+  };
+
+  const startSaving = async (work: () => Promise<void>) => {
+    // A ref, so that a second click before the next render cannot start another run
+    if (savingRef.current) return;
+    savingRef.current = true;
+    setIsSaving(true);
+    try {
+      await work();
+    } catch (error) {
+      console.error('Failed to save bulk changes:', error);
+      setSaveStatus(null);
+      toast.error('Bulk edit failed', { description: error instanceof Error ? error.message : String(error) });
+    } finally {
+      savingRef.current = false;
+      setIsSaving(false);
+    }
+  };
+
+  const handleCancelSave = () => {
+    cancelSaveRef.current = true;
+    setSaveStatus(prev => prev && { ...prev, cancelRequested: true });
+  };
+
+  const handleRetry = () => startSaving(async () => {
+    if (retryRef.current) await runSaves(retryRef.current);
+  });
+
+  const handleSave = () => startSaving(async () => {
       const updates: Partial<Model> = {};
       // Capture selected print settings for STL-only application per model.
       // Important: in bulk edit, empty inputs mean "no change", not "clear".
@@ -668,11 +798,6 @@ export function BulkEditDrawer({
             await onRefresh();
           }
           
-          // Clear selections after regeneration
-          if (onClearSelections) {
-            onClearSelections();
-          }
-          
           // If regeneration was the only action, close and return —
           // BUT don't exit early if we still have per-model-only edits to apply
           // (e.g., STL-only printSettings or Related Files), which are handled
@@ -685,6 +810,7 @@ export function BulkEditDrawer({
             fieldSelection.relatedFiles
           );
           if (Object.keys(updates).length === 0 && !hasPerModelOnlyChanges) {
+            onClearSelections?.();
             onClose();
             return;
           }
@@ -694,14 +820,10 @@ export function BulkEditDrawer({
         }
       }
 
-      // Update UI state
-      onBulkUpdate(updates);
-
-      // Save each model to its respective file
+      // Work out every model's edit first, then save them
       console.debug(`[BulkEdit] Processing ${models.length} models for bulk save`);
-      
-  const savedModels: Model[] = [];
-  for (const model of models) {
+
+      const items: SaveItem[] = models.map((model) => {
         // Ensure filePath is present for saving - convert to JSON file path
         let jsonFilePath;
         if (model.filePath) {
@@ -864,50 +986,17 @@ export function BulkEditDrawer({
           };
         }
 
-        // Debug: show what will be saved
-        console.debug(`[BulkEdit][DEBUG] Saving model ${model.name} -> file: ${updatedModel.filePath}, tagsCount:`, updatedModel.tags?.length || 0);
-        // Save to file
-        await saveModelToFile(updatedModel, model);
-        // Track the saved model so parent can merge without a full refresh
-        savedModels.push(updatedModel as Model);
-      }
+        return { model, updated: updatedModel as Model };
+      });
 
-      // If parent provided onBulkSaved, give it the exact updated models so it
-      // can merge them into state without a full re-fetch. Otherwise fall back
-      // to calling onRefresh() to reload metadata from disk.
-      if (onBulkSaved) {
-        try {
-          onBulkSaved(savedModels);
-        } catch (err) {
-          console.error('onBulkSaved handler threw an error:', err);
-        }
-      } else if (onRefresh) {
-        try {
-          await onRefresh();
-        } catch (err) {
-          console.error('Failed to refresh models after bulk save:', err);
-        }
-      }
-
-      // If regeneration was part of the operation, refresh models
-      if (fieldSelection.regenerateMunchie && onRefresh) {
-        await onRefresh();
-      }
-
-      // Clear selections if regeneration was involved
-      if (fieldSelection.regenerateMunchie && onClearSelections) {
-        onClearSelections();
-      }
-
-      // Close the drawer after successful save
-      onClose();
-    } catch (error) {
-      console.error('Failed to save bulk changes:', error);
-      // You might want to show a toast notification here
-    } finally {
-      setIsSaving(false);
-    }
-  };
+      await runSaves({
+        items,
+        total: items.length,
+        savedBefore: 0,
+        updates,
+        regenerated: fieldSelection.regenerateMunchie,
+      });
+  });
 
   const hasNonGenerateSelections = Object.entries(fieldSelection).some(
     ([key, selected]) => key !== 'generateImages' && selected,
@@ -922,9 +1011,11 @@ export function BulkEditDrawer({
     0,
   );
 
-  if (models.length === 0) return null;
+  if (models.length === 0 && !saveStatus) return null;
 
   const handleSheetOpenChange = (newOpen: boolean) => {
+    // Closing would hide the progress while saves carry on
+    if (!newOpen && savingRef.current) return;
     // Prevent closing the sheet while image generation is in progress
     if (!newOpen && isGeneratingImages) {
       // remember that the user requested a close so we can close afterwards
@@ -933,6 +1024,30 @@ export function BulkEditDrawer({
     }
     if (!newOpen) onClose();
   };
+
+  if (saveStatus) {
+    return (
+      <Sheet open={isOpen} onOpenChange={handleSheetOpenChange}>
+        <SheetContent className="w-full sm:max-w-2xl">
+          <SheetHeader>
+            <SheetTitle className="text-2xl font-semibold text-card-foreground flex items-center gap-2">
+              <Users className="h-6 w-6" />
+              Bulk Edit Models
+            </SheetTitle>
+            <SheetDescription className="text-muted-foreground">
+              Changes to {saveStatus.total} selected models.
+            </SheetDescription>
+          </SheetHeader>
+          <BulkSaveProgress
+            status={saveStatus}
+            onCancel={handleCancelSave}
+            onRetry={handleRetry}
+            onClose={onClose}
+          />
+        </SheetContent>
+      </Sheet>
+    );
+  }
 
   return (
     <Sheet open={isOpen} onOpenChange={handleSheetOpenChange}>

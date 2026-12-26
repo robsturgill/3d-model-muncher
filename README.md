@@ -14,7 +14,7 @@ Organize, search, and preview your 3D printing models with an intuitive interfac
 - **Advanced Search & Filtering**: Server-side filtering and pagination — search by name, tags, category, collection, print status, license, file type, and more without loading the full library
 - **Automatic Scanning**: Auto-generate metadata JSON files from 3MF files
 - **Duplicate Detection**: MD5 hash-based duplicate identification
-- **Bulk Editing**: Edit multiple models simultaneously
+- **Bulk Editing**: Edit multiple models at once, with live progress, cancel, and a list of anything that failed to save so you can retry it
 - **Backup & Restore**: Protect your metadata, pictures and collections with compressed backups and flexible restore options
 - **Image Migration**: Move inline pictures into a `.munchie_media/` folder for faster loading, with a dry run first, verified writes, a saved copy of your metadata and one-click undo
 - **Configuration Management**: Export/import app settings

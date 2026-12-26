@@ -345,6 +345,45 @@ describe('App paging guards', () => {
     expect(saved.find(body => body.id === 'm000').tags).toEqual(['rare', 'added-elsewhere', 'new']);
   });
 
+  it('keeps the selection when a bulk save partly fails, and reports success after the retry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const server = globalThis.fetch;
+    let broken = true;
+    vi.stubGlobal('fetch', vi.fn(async (input: any, init?: RequestInit) =>
+      broken && String(input).endsWith('/api/save-model') && JSON.parse(String(init!.body)).id === 'm001'
+        ? json({ success: false, error: 'disk full' }, 500)
+        : server(input, init)));
+    await start();
+    enterSelectionMode();
+    selectVisible();
+
+    fireEvent.click(screen.getByTestId('selection-mode-edit-button'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Tags' }));
+    const input = screen.getByPlaceholderText('Add a tag...');
+    fireEvent.change(input, { target: { value: 'new' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
+
+    await screen.findByText('Saved 59 of 60, 1 failed');
+    expect(toast).not.toHaveBeenCalledWith('Updated 60 models', expect.anything());
+    fireEvent.click(screen.getByTestId('bulk-save-close'));
+    expect(screen.getByText('60 selected')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('selection-mode-edit-button'));
+    broken = false;
+    saved = [];
+    fireEvent.click(await screen.findByRole('button', { name: 'Tags' }));
+    fireEvent.change(screen.getByPlaceholderText('Add a tag...'), { target: { value: 'newer' } });
+    fireEvent.keyDown(screen.getByPlaceholderText('Add a tag...'), { key: 'Enter' });
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Updated 60 models', expect.anything()));
+    expect(screen.queryByTestId('selection-mode-edit-button')).not.toBeInTheDocument();
+    // The models that were saved the first time kept their first tag
+    expect(saved.find(body => body.id === 'm000').tags).toEqual(['rare', 'new', 'newer']);
+    expect(saved.find(body => body.id === 'm001').tags).toEqual(['rare', 'newer']);
+  }, 20000);
+
   it('does not open bulk edit when the other pages cannot be re-read', async () => {
     await start();
     enterSelectionMode();

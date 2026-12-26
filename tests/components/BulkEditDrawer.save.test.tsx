@@ -1,0 +1,323 @@
+// @vitest-environment jsdom
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { toast } from 'sonner';
+import { BulkEditDrawer } from '../../src/components/BulkEditDrawer';
+import type { Model } from '../../src/types/model';
+import { RendererPool } from '../../src/utils/rendererPool';
+
+vi.mock('sonner', () => ({ toast: Object.assign(vi.fn(), { success: vi.fn(), error: vi.fn() }) }));
+
+const makeModel = (i: number) => ({
+  id: `m${i}`,
+  name: `Model ${i}`,
+  filePath: `lib/m${i}.3mf`,
+  modelUrl: `/models/lib/m${i}.3mf`,
+  tags: [`own${i}`, 'shared'],
+  designer: `designer ${i}`,
+  isPrinted: false,
+  hidden: false,
+}) as unknown as Model;
+
+interface Call { body: any; ok: () => Promise<void>; fail: (error?: string) => Promise<void>; drop: () => Promise<void> }
+let calls: Call[];
+let answered: number;
+let peak: number;
+
+beforeEach(() => {
+  calls = [];
+  answered = 0;
+  peak = 0;
+  let open = 0;
+  vi.mocked(toast).mockClear();
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.spyOn(console, 'debug').mockImplementation(() => {});
+  vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
+    peak = Math.max(peak, ++open);
+    const settle = (finish: () => void) => act(async () => { open--; finish(); await new Promise(r => setTimeout(r, 0)); });
+    calls.push({
+      body: JSON.parse(String(init.body)),
+      ok: () => settle(() => resolve({ ok: true, status: 200, json: async () => ({ success: true }) })),
+      fail: (error = 'disk full') => settle(() => resolve({ ok: false, status: 500, json: async () => ({ success: false, error }) })),
+      drop: () => settle(() => reject(new TypeError('Failed to fetch'))),
+    });
+  })));
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+function setup(count: number) {
+  const props = {
+    models: Array.from({ length: count }, (_, i) => makeModel(i)),
+    isOpen: true,
+    onClose: vi.fn(),
+    onBulkUpdate: vi.fn(),
+    onBulkSaved: vi.fn(),
+    categories: [],
+  };
+  const view = render(<BulkEditDrawer {...props} />);
+  return { props, view };
+}
+
+function addTag(tag: string) {
+  fireEvent.click(screen.getByRole('button', { name: 'Tags' }));
+  const input = screen.getByPlaceholderText('Add a tag...');
+  fireEvent.change(input, { target: { value: tag } });
+  fireEvent.keyDown(input, { key: 'Enter' });
+}
+const save = () => act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]); });
+const click = (name: string) => act(async () => { fireEvent.click(screen.getByRole('button', { name })); });
+/** Answer every unanswered request, including the ones started by answering. */
+async function answerAll(answer: (call: Call, index: number) => Promise<void> = call => call.ok()) {
+  for (; answered < calls.length; answered++) await answer(calls[answered], answered);
+}
+const unload = () => {
+  const event = new Event('beforeunload', { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+};
+
+describe('BulkEditDrawer saving', () => {
+  it('stays open and counts progress, saving at most 4 at a time', async () => {
+    const { props } = setup(10);
+    addTag('new');
+    await save();
+
+    expect(screen.getByText('Saving 0 of 10')).toBeInTheDocument();
+    expect(calls).toHaveLength(4);
+    await calls[0].ok();
+    await calls[1].ok();
+    answered = 2;
+    expect(screen.getByText('Saving 2 of 10')).toBeInTheDocument();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onBulkUpdate).not.toHaveBeenCalled();
+
+    await answerAll();
+    expect(calls).toHaveLength(10);
+    expect(peak).toBe(4);
+  });
+
+  it('reports success only after the last save has finished', async () => {
+    const { props } = setup(6);
+    addTag('new');
+    await save();
+    for (; answered < 5; answered++) await calls[answered].ok();
+    expect(screen.getByText('Saving 5 of 6')).toBeInTheDocument();
+    expect(props.onBulkUpdate).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+
+    await calls[5].ok();
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(props.onBulkUpdate).toHaveBeenCalledTimes(1);
+    expect(props.onBulkUpdate.mock.calls[0][1]).toBe(6);
+    expect(props.onBulkSaved.mock.calls[0][0]).toHaveLength(6);
+  });
+
+  it("keeps each model's own tags: adds and removes, sends no other field", async () => {
+    setup(3);
+    addTag('new');
+    fireEvent.click(screen.getByText('shared'));
+    await save();
+    await answerAll();
+    expect(calls.map(c => c.body)).toEqual([0, 1, 2].map(i => ({
+      id: `m${i}`,
+      filePath: `lib/m${i}-munchie.json`,
+      tags: [`own${i}`, 'new'],
+    })));
+  });
+
+  it('hands the parent the saved models with their original file paths', async () => {
+    const { props } = setup(2);
+    addTag('new');
+    await save();
+    await answerAll();
+    expect(props.onBulkSaved.mock.calls[0][0].map((m: Model) => m.filePath)).toEqual(['lib/m0.3mf', 'lib/m1.3mf']);
+    expect(props.onBulkSaved.mock.calls[0][1]).toEqual({ keepSelection: true });
+  });
+
+  it('lists failures with names and reasons, and retries only those', async () => {
+    const { props } = setup(6);
+    addTag('new');
+    await save();
+    await answerAll((call, i) => (i === 1 ? call.fail('disk full') : i === 4 ? call.drop() : call.ok()));
+
+    expect(screen.getByText('Saved 4 of 6, 2 failed')).toBeInTheDocument();
+    expect(screen.getByText('Model 1')).toBeInTheDocument();
+    expect(screen.getByText('disk full')).toBeInTheDocument();
+    expect(screen.getByText('Model 4')).toBeInTheDocument();
+    expect(screen.getByText('Failed to fetch')).toBeInTheDocument();
+    expect(props.onBulkUpdate).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onBulkSaved.mock.calls[0][0].map((m: Model) => m.id)).toEqual(['m0', 'm2', 'm3', 'm5']);
+    expect(toast).toHaveBeenCalledWith('4 saved, 2 failed', expect.anything());
+
+    await click('Retry failed (2)');
+    expect(screen.getByText('Saving 4 of 6')).toBeInTheDocument();
+    await answerAll();
+    expect(calls.slice(6).map(c => c.body)).toEqual([calls[1].body, calls[4].body]);
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(props.onBulkUpdate).toHaveBeenCalledTimes(1);
+    expect(props.onBulkUpdate.mock.calls[0][1]).toBe(6);
+    expect(props.onBulkSaved.mock.calls[1][0].map((m: Model) => m.id)).toEqual(['m1', 'm4']);
+  });
+
+  it('keeps the failure list and the edit when the parent re-renders with fresh model objects', async () => {
+    const { props, view } = setup(2);
+    addTag('new');
+    await save();
+    await answerAll((call, i) => (i === 1 ? call.fail() : call.ok()));
+    view.rerender(<BulkEditDrawer {...props} models={props.models.map(m => ({ ...m }))} />);
+    expect(screen.getByText('Saved 1 of 2, 1 failed')).toBeInTheDocument();
+    await click('Retry failed (1)');
+    expect(calls[2].body.tags).toEqual(['own1', 'shared', 'new']);
+  });
+
+  it('keeps the form as filled in when the parent re-renders the same selection', () => {
+    const { props, view } = setup(2);
+    addTag('new');
+    view.rerender(<BulkEditDrawer {...props} models={props.models.map(m => ({ ...m }))} />);
+    expect(screen.getByPlaceholderText('Add a tag...')).toBeInTheDocument();
+    expect(screen.getByText('new')).toBeInTheDocument();
+  });
+
+  it('Cancel starts no further saves, says how many were saved, and can finish the rest', async () => {
+    const { props } = setup(10);
+    addTag('new');
+    await save();
+    await calls[0].ok();
+    answered = 1;
+    await click('Cancel');
+    expect(screen.getByRole('button', { name: 'Cancelling...' })).toBeDisabled();
+    await answerAll();
+
+    expect(calls).toHaveLength(5); // the first four, plus the one started by the first answer
+    expect(screen.getByText('Stopped. Saved 5 of 10, 5 not saved')).toBeInTheDocument();
+    expect(toast).toHaveBeenCalledWith('Stopped: 5 of 10 saved', expect.anything());
+    expect(props.onBulkUpdate).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onBulkSaved.mock.calls[0][0]).toHaveLength(5);
+
+    await click('Save remaining (5)');
+    await answerAll();
+    expect(calls.map(c => c.body.id).sort()).toEqual(Array.from({ length: 10 }, (_, i) => `m${i}`).sort());
+    await waitFor(() => expect(props.onBulkUpdate).toHaveBeenCalledTimes(1));
+  });
+
+  it("cannot be closed while saving; Close afterwards leaves the parent's selection alone", async () => {
+    const { props } = setup(2);
+    addTag('new');
+    await save();
+    const x = screen.getByText('Close', { selector: '.sr-only' }).closest('button')!;
+    fireEvent.click(x);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(props.onClose).not.toHaveBeenCalled();
+
+    await answerAll(call => call.fail());
+    fireEvent.click(screen.getByTestId('bulk-save-close'));
+    expect(props.onClose).toHaveBeenCalledTimes(1);
+    expect(props.onBulkUpdate).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a successful run', (call: Call) => call.ok()],
+    ['a failed run', (call: Call) => call.fail()],
+  ])('shows the form again when reopened after %s', async (_name, answer) => {
+    const { props, view } = setup(2);
+    props.onClose.mockImplementation(() => view.rerender(<BulkEditDrawer {...props} isOpen={false} />));
+    addTag('new');
+    await save();
+    await answerAll(answer);
+    const close = screen.queryByTestId('bulk-save-close');
+    if (close) fireEvent.click(close);
+    view.rerender(<BulkEditDrawer {...props} />);
+    expect(screen.getAllByRole('button', { name: 'Save Changes' })).not.toHaveLength(0);
+  });
+
+  it('warns before the tab is closed only while saves are running', async () => {
+    setup(2);
+    addTag('new');
+    expect(unload()).toBe(false);
+    await save();
+    expect(unload()).toBe(true);
+    await calls[0].ok();
+    expect(unload()).toBe(true);
+    await calls[1].fail();
+    answered = 2;
+    expect(unload()).toBe(false);
+    await click('Retry failed (1)');
+    expect(unload()).toBe(true);
+    await answerAll();
+    expect(unload()).toBe(false);
+  });
+
+  it('removes the warning if the drawer goes away', async () => {
+    const { view } = setup(2);
+    addTag('new');
+    await save();
+    view.unmount();
+    expect(unload()).toBe(false);
+  });
+});
+
+describe('BulkEditDrawer regenerate and generate images', () => {
+  /** Regeneration answers at once; saves stay under the test's control. */
+  function answerRegenerate() {
+    const save = globalThis.fetch;
+    vi.stubGlobal('fetch', vi.fn((url: string, init: RequestInit) =>
+      url === '/api/regenerate-munchie-files'
+        ? Promise.resolve({ ok: true, json: async () => ({ success: true, processed: 2 }) })
+        : save(url, init)));
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  }
+
+  it('keeps the selection after regenerating until the other edits have saved', async () => {
+    answerRegenerate();
+    const onClearSelections = vi.fn();
+    const onRefresh = vi.fn(async () => {});
+    const { props, view } = setup(2);
+    view.rerender(<BulkEditDrawer {...props} onClearSelections={onClearSelections} onRefresh={onRefresh} />);
+    addTag('new');
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerate Munchie Files' }));
+    await save();
+    await answerAll((call, i) => (i === 1 ? call.fail() : call.ok()));
+    expect(onClearSelections).not.toHaveBeenCalled();
+    expect(onRefresh).toHaveBeenCalledTimes(2);
+
+    await click('Retry failed (1)');
+    await answerAll();
+    expect(onClearSelections).toHaveBeenCalledTimes(1);
+  });
+
+  it('clears the selection and closes when regenerating is the only edit', async () => {
+    answerRegenerate();
+    const onClearSelections = vi.fn();
+    const { props, view } = setup(2);
+    view.rerender(<BulkEditDrawer {...props} onClearSelections={onClearSelections} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Regenerate Munchie Files' }));
+    await save();
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(onClearSelections).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(0);
+  });
+
+  it('does not report generated images that failed to save', async () => {
+    vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const { props } = setup(2);
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Images' }));
+    // The first is the field's checkbox, the second starts generation
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Generate Images' })[1]); });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(unload()).toBe(true);
+    await calls[0].fail();
+    await waitFor(() => expect(calls).toHaveLength(2));
+    await calls[1].ok();
+
+    await waitFor(() => expect(props.onBulkSaved).toHaveBeenCalled());
+    expect(props.onBulkSaved.mock.calls[0][0].map((m: Model) => m.id)).toEqual(['m1']);
+    expect(toast.error).toHaveBeenCalledWith('1 generated image could not be saved');
+    expect(unload()).toBe(false);
+  });
+});
