@@ -361,6 +361,47 @@ describe('the cost of a request path is bounded', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
 
+  describe('a long list given to delete-models', () => {
+    /** Sends 20 slow-to-check paths, calling `meanwhile` as soon as other work gets a turn. */
+    async function sendSlowList(meanwhile: (checked: number) => void) {
+      const stat = fs.statSync;
+      const folder = path.join(root, 'sub');
+      let checked = 0;
+      const spy = vi.spyOn(fs, 'statSync').mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+        if (file === folder) {
+          if (checked++ === 0) setImmediate(() => meanwhile(checked));
+          for (const until = Date.now() + 5; Date.now() < until;);
+        }
+        return stat(file, options);
+      }) as typeof fs.statSync);
+      try {
+        return await request(app).post('/api/delete-models').send({ files: [...Array(19).fill('sub/none.stl'), 'sub/in.stl'] });
+      } finally {
+        spy.mockRestore();
+      }
+    }
+
+    it('lets other requests in between', async () => {
+      let turnAfter = 0;
+      const res = await sendSlowList((checked) => { turnAfter = checked; });
+      expect(res.body.deleted).toEqual(['sub/in.stl']);
+      expect(turnAfter).toBeGreaterThan(0);
+      expect(turnAfter).toBeLessThan(20);
+    });
+
+    it('deletes nothing when a restore started meanwhile', async () => {
+      const migration = require('../../server-utils/migration');
+      let busy: { mockRestore: () => void } | undefined;
+      try {
+        const res = await sendSlowList(() => { busy = vi.spyOn(migration, 'busy').mockReturnValue('restore'); });
+        expect(res.status).toBe(409);
+        expect(fs.existsSync(path.join(root, 'sub', 'in.stl'))).toBe(true);
+      } finally {
+        busy?.mockRestore();
+      }
+    });
+  });
+
   it('routes that take a list report each absurd path', async () => {
     const started = Date.now();
     const deleted = await request(app).post('/api/delete-models').send({ files: [absurd, 'sub/in.stl'] });

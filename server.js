@@ -2824,8 +2824,16 @@ app.post('/api/delete-models', notWhileRewriting, async (req, res) => {
   ensureModelIndex();
   // Sidecar -> listed id (or null) for everything these files belong to, taken up front
   const affected = new Map();
-  // Only files inside the models folder take part, here and in the index below
-  const requested = files.map(file => [file, resolveInside(modelsDir, file)]);
+  // Only files inside the models folder take part, here and in the index below.
+  // Checking a path reads the disk, so other requests get a turn during a long list
+  const yieldNow = makeYielder();
+  const requested = [];
+  for (const file of files) {
+    await yieldNow();
+    requested.push([file, resolveInside(modelsDir, file)]);
+  }
+  // One of those may have started restoring or undoing
+  if (rewritingLibrary()) return libraryBusy(res);
   for (const [, filePath] of requested) {
     if (!filePath) continue;
     const jsonPath = filePath
