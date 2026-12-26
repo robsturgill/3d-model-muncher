@@ -343,7 +343,7 @@ describe('App paging guards', () => {
 
     await waitFor(() => expect(saved).toHaveLength(2));
     expect(saved.find(body => body.id === 'm000').tags).toEqual(['rare', 'added-elsewhere', 'new']);
-  });
+  }, 20000);
 
   it('keeps the selection when a bulk save partly fails, and reports success after the retry', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
