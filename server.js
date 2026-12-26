@@ -875,6 +875,42 @@ function readSidecarForRewrite(jsonPath) {
   throw error;
 }
 
+/**
+ * `parsed:N` names a picture by position. Returns a function that rewrites such a
+ * descriptor from the old list of pictures to the new one. A picture that is gone
+ * keeps its position, unless a picture that moved has taken it (then null).
+ * Anything else is returned unchanged.
+ */
+function followPictures(oldPictures, newPictures, modelsRoot) {
+  const md5 = bytes => crypto.createHash('md5').update(bytes).digest('hex');
+  const contents = value => {
+    if (typeof value !== 'string') return value;
+    const inline = mediaStore.decodeDataUrl(value);
+    if (inline) return md5(inline.bytes);
+    const name = mediaStore.toMediaName(value);
+    try {
+      if (name) return md5(fs.readFileSync(path.join(mediaStore.getMediaDir(modelsRoot), name)));
+    } catch { /* a missing file matches nothing */ }
+    return value;
+  };
+  const before = (Array.isArray(oldPictures) ? oldPictures : []).map(contents);
+  const after = (Array.isArray(newPictures) ? newPictures : []).map(contents);
+  const taken = new Set();
+  const moved = before.map((picture, i) => {
+    const j = after[i] === picture && !taken.has(i) ? i : after.findIndex((other, k) => other === picture && !taken.has(k));
+    if (j === -1) return null;
+    taken.add(j);
+    return j;
+  });
+  return descriptor => {
+    const match = /^parsed:(\d+)$/.exec(descriptor);
+    if (!match || Number(match[1]) >= before.length) return descriptor;
+    const i = Number(match[1]);
+    if (moved[i] !== null) return `parsed:${moved[i]}`;
+    return taken.has(i) ? null : descriptor;
+  };
+}
+
 // What the user wrote or set in `current`, laid over freshly parsed metadata
 function keepUserFields(parsed, current) {
   const kept = {
@@ -1912,10 +1948,17 @@ app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) =>
           for (let i = 0; i < userArr.length; i++) available.push(`user:${i}`);
           // The user's order first, then pictures it does not mention
           const chosen = Array.isArray(currentData.userDefined?.imageOrder) ? currentData.userDefined.imageOrder : [];
-          const rebuiltOrder = [...new Set([...chosen.filter(d => available.includes(d)), ...available])];
+          // The file may yield other pictures than last time: choices follow the picture, not the position
+          const follow = followPictures(currentData.parsedImages || currentData.images, parsed, getAbsoluteModelsPath());
+          const rebuiltOrder = [...new Set([...chosen.map(follow).filter(d => available.includes(d)), ...available])];
 
           if (!mergedMetadata.userDefined || typeof mergedMetadata.userDefined !== 'object') mergedMetadata.userDefined = {};
           mergedMetadata.userDefined = { ...(mergedMetadata.userDefined || {}), imageOrder: rebuiltOrder };
+          if (mergedMetadata.userDefined.thumbnail !== undefined) {
+            const thumbnail = follow(mergedMetadata.userDefined.thumbnail);
+            if (thumbnail === null) delete mergedMetadata.userDefined.thumbnail;
+            else mergedMetadata.userDefined.thumbnail = thumbnail;
+          }
         } catch (e) {
           console.warn('Failed to rebuild userDefined.imageOrder during regeneration:', e);
         }
