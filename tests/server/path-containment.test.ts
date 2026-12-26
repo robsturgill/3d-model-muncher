@@ -1,0 +1,281 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import request from 'supertest';
+import fs from 'fs';
+import path from 'path';
+import { createTempModelsDir, setServerModelDir, writeJson } from './helpers';
+
+const app = require('../../server');
+
+/**
+ * Every endpoint that takes a path, name or id must stay inside the models
+ * folder. The layout puts a sibling whose name starts like the root next to it,
+ * and a linked folder inside the root that leads there.
+ */
+let tmp: { root: string; cleanup: () => void };
+let root: string;
+let outside: string;
+
+const sidecar = (id: string, extra: object = {}) => ({ id, name: id, hash: `h-${id}`, fileSize: '0 MB', ...extra });
+const SECRET = 'do-not-leak';
+
+/** Names and contents of everything outside the models folder. */
+function outsideState(): string {
+  const found: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (full === root) continue;
+      if (entry.isDirectory()) {
+        found.push(`${full}/`);
+        walk(full);
+      } else found.push(`${full}=${fs.readFileSync(full, 'utf8')}`);
+    }
+  };
+  walk(tmp.root);
+  return found.sort().join('\n');
+}
+
+let before: string;
+
+beforeEach(() => {
+  tmp = createTempModelsDir();
+  root = path.join(tmp.root, 'models');
+  outside = path.join(tmp.root, 'models-private');
+  fs.mkdirSync(path.join(root, 'sub'), { recursive: true });
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, 'x.3mf'), 'outside model');
+  writeJson(path.join(outside, 'x-munchie.json'), sidecar('outside-id', { notes: SECRET }));
+  fs.writeFileSync(path.join(outside, 'x.gcode'), `; ${SECRET}`);
+  fs.writeFileSync(path.join(root, 'sub', 'in.stl'), 'solid a\nendsolid a\n');
+  writeJson(path.join(root, 'sub', 'in-stl-munchie.json'), sidecar('inside-id'));
+  fs.symlinkSync(outside, path.join(root, 'link'), 'junction');
+  setServerModelDir(root);
+  before = outsideState();
+});
+
+afterEach(() => {
+  // the link goes first, so cleanup never follows it
+  fs.unlinkSync(path.join(root, 'link'));
+  tmp.cleanup();
+});
+
+/** Ways of naming `file` in the folder beside the models folder. */
+const escapes = (file: string): Array<[string, string]> => [
+  ['dot-dot', `../models-private/${file}`],
+  ['dot-dot below a folder', `sub/../../models-private/${file}`],
+  ['absolute', `{outside}/${file}`],
+  ['backslashes', `..\\models-private\\${file}`],
+  ['linked folder', `link/${file}`],
+  ['NUL byte', `sub/a\0/../../models-private/${file}`],
+];
+
+// the folder beside the root only exists once a test is running
+const at = (name: string) => name.replace('{outside}', () => outside);
+
+describe('resolveInside', () => {
+  const { resolveInside } = require('../../server-utils/safePath');
+
+  it('returns the resolved path for names inside the root', () => {
+    for (const name of ['sub/in.stl', 'new/deeper/file.json', 'Vase..final.stl', '．．/fullwidth.stl', '%2e%2e/x.stl', 'sub/../sub/in.stl']) {
+      expect(resolveInside(root, name)).toBe(path.resolve(root, name));
+    }
+    expect(resolveInside(root, path.join(root, 'sub', 'in.stl'))).toBe(path.join(root, 'sub', 'in.stl'));
+  });
+
+  it('refuses everything that leaves the root', () => {
+    for (const [, name] of escapes('x.3mf').filter(([how]) => how !== 'backslashes')) {
+      expect(resolveInside(root, at(name))).toBeNull();
+    }
+    for (const bad of ['..', '../models-private', `${root}-private/x`, 'link', 'link/new/file', 42, undefined, ['a']]) {
+      expect(resolveInside(root, bad)).toBeNull();
+    }
+  });
+
+  it('gives the root itself only when asked to', () => {
+    expect(resolveInside(root, '.')).toBeNull();
+    expect(resolveInside(root, '.', { allowRoot: true })).toBe(root);
+  });
+
+  // Windows needs extra rights to link a file
+  it.skipIf(process.platform === 'win32')('follows a linked file, and a root that is itself a link', () => {
+    fs.symlinkSync(path.join(outside, 'x.3mf'), path.join(root, 'linked.3mf'));
+    expect(resolveInside(root, 'linked.3mf')).toBe(path.join(root, 'linked.3mf'));
+    const alias = path.join(tmp.root, 'alias');
+    fs.symlinkSync(root, alias, 'junction');
+    try {
+      expect(resolveInside(alias, 'sub/in.stl')).toBe(path.join(alias, 'sub', 'in.stl'));
+      expect(resolveInside(alias, 'link/x.3mf')).toBeNull();
+    } finally {
+      fs.unlinkSync(alias);
+    }
+  });
+});
+
+describe('endpoints refuse paths outside the models folder', () => {
+  it.each(escapes('x-munchie.json'))('load-model: %s', async (_how, filePath) => {
+    const res = await request(app).get('/api/load-model').query({ filePath: at(filePath) });
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(res.body)).not.toContain(SECRET);
+  });
+
+  it.each(['%2e%2e%2fmodels-private%2fx-munchie.json', '..%2Fmodels-private%2Fx-munchie.json', 'sub%2F%00%2F..%2F..%2Fmodels-private%2Fx-munchie.json'])(
+    'load-model, percent-encoded in the address: %s', async (encoded) => {
+      const res = await request(app).get(`/api/load-model?filePath=${encoded}`);
+      expect(res.status).toBeGreaterThanOrEqual(400);
+      expect(JSON.stringify(res.body)).not.toContain(SECRET);
+    });
+
+  it.each(escapes('x-munchie.json'))('save-model: %s', async (how, filePath) => {
+    const res = await request(app).post('/api/save-model').send({ filePath: at(filePath), notes: 'overwritten' });
+    // here a backslash is an ordinary character, so that name lands inside
+    if (how === 'backslashes' && path.sep === '/') expect(res.status).toBe(200);
+    else expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(['.', 'sub/..'])('save-model: the models folder itself (%s)', async (filePath) => {
+    const res = await request(app).post('/api/save-model').send({ filePath, notes: 'n' });
+    expect(res.status).toBe(403);
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(escapes('x.3mf'))('regenerate-munchie-files: %s', async (_how, filePath) => {
+    const res = await request(app).post('/api/regenerate-munchie-files').send({ filePaths: [at(filePath)] });
+    expect(res.body.processed).toBe(0);
+    expect(res.body.errors).toHaveLength(1);
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(escapes('x.gcode'))('parse-gcode reading: %s', async (_how, gcodeFilePath) => {
+    const res = await request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('storageMode', 'parse-only').field('gcodeFilePath', at(gcodeFilePath));
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(JSON.stringify(res.body)).not.toContain(SECRET);
+  });
+
+  it.each([
+    ...escapes('x.3mf'),
+    ['the models folder', '/models/'],
+    ['the models folder as a dot', '.'],
+  ])('parse-gcode saving: %s', async (_how, modelFileUrl) => {
+    const res = await request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('modelFileUrl', at(modelFileUrl))
+      .field('storageMode', 'save-and-link').field('overwrite', 'true')
+      .attach('file', Buffer.from('; new gcode'), 'up.gcode');
+    if (_how === 'backslashes' && res.status === 200) {
+      // a backslash is an ordinary character here: the file lands inside
+      expect(res.body.success).toBe(true);
+    } else {
+      expect(res.status).toBeGreaterThanOrEqual(400);
+    }
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(['../models-private', '../models-evil', 'link/new-folder', 'sub/../../escaped', 'a\0b'])(
+    'create-model-folder: %s', async (folder) => {
+      const res = await request(app).post('/api/create-model-folder').send({ folder });
+      expect(res.status).toBe(400);
+      expect(outsideState()).toBe(before);
+    });
+
+  it('create-model-folder still creates folders inside', async () => {
+    const res = await request(app).post('/api/create-model-folder').send({ folder: ' /new//Vase..ünï/ ' });
+    expect(res.body).toMatchObject({ success: true, created: true, path: 'new/Vase..ünï' });
+    const again = await request(app).post('/api/create-model-folder').send({ folder: '.' });
+    expect(again.body).toMatchObject({ success: true, created: false, path: '' });
+  });
+
+  it.each(['../models-private', 'link', 'link/deeper'])('upload-models destination: %s', async (destination) => {
+    const res = await request(app).post('/api/upload-models')
+      .field('destinations', JSON.stringify([destination]))
+      .attach('files', Buffer.from('solid a\nendsolid a\n'), 'up.stl');
+    expect(res.status).toBe(200);
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(escapes('x.3mf'))('delete-models: %s', async (_how, file) => {
+    const res = await request(app).post('/api/delete-models').send({ files: [at(file)] });
+    expect(res.status).toBe(200);
+    expect(res.body.deleted).toEqual([]);
+    expect(outsideState()).toBe(before);
+  });
+
+  it('delete-models does not index a sidecar outside the folder', async () => {
+    fs.writeFileSync(path.join(root, 'junk.txt'), 'x');
+    const res = await request(app).post('/api/delete-models')
+      .send({ files: ['junk.txt', '../models-private/x-munchie.json'] });
+    expect(res.body.deleted).toEqual(['junk.txt']);
+    const loaded = await request(app).get('/api/load-model').query({ id: 'outside-id' });
+    expect(loaded.status).toBe(404);
+    await request(app).delete('/api/models/delete').send({ modelIds: ['outside-id'], fileTypes: ['3mf', 'json'] });
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(escapes('x.3mf'))('verify-file: %s', async (how, file) => {
+    const res = await request(app).post('/api/verify-file').send({ path: at(file) });
+    // a leading slash is stripped, so an absolute path names a file inside
+    if (how === 'absolute' || res.status === 200) expect(res.body.exists).toBe(false);
+    else expect(res.status).toBeGreaterThanOrEqual(400);
+  });
+
+  it('verify-file still answers for names inside', async () => {
+    const res = await request(app).post('/api/verify-file').send({ path: '/sub/in.stl' });
+    expect(res.body).toMatchObject({ success: true, exists: true, isFile: true });
+  });
+
+  it.each(escapes('x.3mf'))('validate-3mf: %s', async (how, file) => {
+    const res = await request(app).get('/api/validate-3mf').query({ file: at(file) });
+    expect(res.body.valid).not.toBe(true);
+    expect(res.body.size).toBeUndefined();
+    if (['dot-dot', 'linked folder', 'NUL byte'].includes(how)) expect(res.status).toBe(403);
+  });
+
+  it.each(['../models-private/x', '..%2fmodels-private%2fx', 'link/x', 'a\0b'])('ids are not paths: %s', async (id) => {
+    const loaded = await request(app).get('/api/load-model').query({ id });
+    expect(loaded.status).toBe(404);
+    const thumb = await request(app).get(`/api/model-thumbnail/${encodeURIComponent(id)}`);
+    expect(thumb.status).toBe(404);
+    const saved = await request(app).post('/api/save-model').send({ id, notes: 'n' });
+    expect(saved.status).toBe(404);
+    await request(app).delete('/api/models/delete').send({ modelIds: [id] });
+    await request(app).post('/api/regenerate-munchie-files').send({ modelIds: [id] });
+    expect(outsideState()).toBe(before);
+  });
+
+  it.each(['/models/%2e%2e/models-private/x.gcode', '/models/..%2fmodels-private%2fx.gcode', '/api/media/%2e%2e%2f%2e%2e%2fmodels-private%2fx.gcode'])(
+    'static files: %s', async (url) => {
+      const res = await request(app).get(url);
+      expect(res.text ?? '').not.toContain(SECRET);
+    });
+
+  it('a backup cannot write through a linked folder', async () => {
+    const backupData = {
+      version: '2',
+      files: [{
+        relativePath: 'link/x-munchie.json', originalPath: 'link/x-munchie.json', hash: 'h', id: 'outside-id',
+        jsonData: sidecar('outside-id', { notes: 'overwritten' }),
+      }],
+    };
+    await request(app).post('/api/restore-munchie-files').send({ backupData, strategy: 'path-match' });
+    expect(outsideState()).toBe(before);
+  });
+});
+
+describe('ordinary requests still work', () => {
+  it('saves and loads by relative and absolute path inside the folder', async () => {
+    for (const filePath of ['sub/in-stl-munchie.json', path.join(root, 'sub', 'in-stl-munchie.json'), 'sub/in.stl']) {
+      const saved = await request(app).post('/api/save-model').send({ filePath, notes: `via ${filePath}` });
+      expect(saved.status).toBe(200);
+    }
+    const loaded = await request(app).get('/api/load-model').query({ filePath: 'sub/in-stl-munchie.json' });
+    expect(loaded.body.notes).toBe('via sub/in.stl');
+  });
+
+  it('saves G-code beside the model', async () => {
+    const res = await request(app).post('/api/parse-gcode')
+      .field('modelFilePath', 'sub/in.stl').field('modelFileUrl', '/models/sub/in.stl').field('storageMode', 'save-and-link')
+      .attach('file', Buffer.from('; new gcode'), 'up.gcode');
+    expect(res.body.success).toBe(true);
+    expect(fs.readFileSync(path.join(root, 'sub', 'in.gcode'), 'utf8')).toBe('; new gcode');
+  });
+});

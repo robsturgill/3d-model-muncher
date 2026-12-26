@@ -17,6 +17,7 @@ const collectionStore = require('./server-utils/collectionStore');
 const mediaStore = require('./server-utils/mediaStore');
 const migration = require('./server-utils/migration');
 const backupStore = require('./server-utils/backup');
+const { resolveInside } = require('./server-utils/safePath');
 const { makeYielder, walkSidecars, copyFileAtomic } = require('./server-utils/fsUtils');
 
 const app = express();
@@ -1094,15 +1095,9 @@ app.post('/api/save-model', async (req, res) => {
       const modelsRoot = getAbsoluteModelsPath();
       filePath = path.relative(modelsRoot, indexedPath).replace(/\\/g, '/');
       } else {
-        // Resolve provided filePath to absolute path
-        if (path.isAbsolute(filePath)) {
-          absoluteFilePath = filePath;
-        } else {
-          absoluteFilePath = path.join(getAbsoluteModelsPath(), filePath);
-        }
+        // Relative to the models folder, or absolute; resolved by the check below
+        absoluteFilePath = filePath;
       }
-
-    console.log('Resolved file path for saving:', absoluteFilePath);
 
     // Require relative filePath and ensure the target is inside the configured models directory
     if (path.isAbsolute(filePath) && !(filePath && filePath.startsWith('./') === false)) {
@@ -1111,19 +1106,15 @@ app.post('/api/save-model', async (req, res) => {
       return res.status(400).json({ success: false, error: 'Absolute file paths are not allowed' });
     }
 
-    try {
-      const resolvedTarget = path.resolve(absoluteFilePath);
-      const modelsDirResolved = path.resolve(getAbsoluteModelsPath());
-      const relative = path.relative(modelsDirResolved, resolvedTarget);
-      if (relative.startsWith('..') || (relative === '' && resolvedTarget !== modelsDirResolved)) {
-        console.warn('Attempt to save model outside models directory blocked:', resolvedTarget, 'relativeToModelsDir=', relative);
-        return res.status(403).json({ success: false, error: 'Access denied' });
-      }
-    } catch (e) {
-      console.error('Error resolving paths for save-model containment check:', e);
-      return res.status(400).json({ success: false, error: 'Invalid file path' });
+    // Everything below uses the checked path, never the one from the request
+    const checkedPath = resolveInside(getAbsoluteModelsPath(), absoluteFilePath);
+    if (!checkedPath) {
+      console.warn('Attempt to save model outside models directory blocked:', absoluteFilePath);
+      return res.status(403).json({ success: false, error: 'Access denied' });
     }
-    
+    absoluteFilePath = checkedPath;
+    console.log('Resolved file path for saving:', absoluteFilePath);
+
     // Load existing model JSON (be defensive against corrupt or partial files)
     let existing;
     try {
@@ -2025,7 +2016,8 @@ app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) =>
           let rel = rawPath.replace(/\\/g, '/').replace(/^\//, '');
           if (rel.includes('..')) { errors.push({ filePath: rawPath, error: 'Path traversal not allowed' }); continue; }
 
-          const modelFilePath = path.join(modelsDir, rel);
+          const modelFilePath = resolveInside(modelsDir, path.join(modelsDir, rel));
+          if (!modelFilePath) { errors.push({ filePath: rawPath, error: 'Path traversal not allowed' }); continue; }
 
           if (!fs.existsSync(modelFilePath)) { errors.push({ filePath: rawPath, error: 'Model file not found' }); continue; }
 
@@ -2035,7 +2027,8 @@ app.post('/api/regenerate-munchie-files', notWhileRewriting, async (req, res) =>
           else if (rel.toLowerCase().endsWith('.stl')) jsonRel = rel.replace(/\.stl$/i, '-stl-munchie.json');
           else { errors.push({ filePath: rawPath, error: 'Unsupported file type' }); continue; }
 
-          const jsonPath = path.join(modelsDir, jsonRel);
+          const jsonPath = resolveInside(modelsDir, path.join(modelsDir, jsonRel));
+          if (!jsonPath) { errors.push({ filePath: rawPath, error: 'Path traversal not allowed' }); continue; }
           // Derive a sensible id from filename if none exists
           const derivedId = path.basename(rel).replace(/\.3mf$/i, '').replace(/\.stl$/i, '');
 
@@ -2114,7 +2107,11 @@ app.post('/api/upload-models', notWhileRewriting, upload.array('files'), async (
           destFolder = candidate || 'uploads';
         }
 
-        const destDir = path.join(modelsDir, destFolder);
+        const destDir = resolveInside(modelsDir, path.join(modelsDir, destFolder), { allowRoot: true });
+        if (!destDir) {
+          errors.push({ file: original, error: 'Access denied: destination is outside the models folder' });
+          continue;
+        }
         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
 
         let targetPath = path.join(destDir, base);
@@ -2282,10 +2279,8 @@ app.post('/api/parse-gcode', upload.single('file'), async (req, res) => {
       }
       
       // Resolve path relative to modelsDir and validate it stays within
-      const resolvedModelsDir = path.resolve(modelsDir);
-      const absGcodePath = path.resolve(modelsDir, gcodeFilePath);
-      
-      if (!absGcodePath.startsWith(resolvedModelsDir + path.sep) && absGcodePath !== resolvedModelsDir) {
+      const absGcodePath = resolveInside(modelsDir, gcodeFilePath);
+      if (!absGcodePath) {
         return res.status(403).json({ success: false, error: 'Access denied: path outside models directory' });
       }
       
@@ -2336,12 +2331,11 @@ app.post('/api/parse-gcode', upload.single('file'), async (req, res) => {
           return res.status(403).json({ success: false, error: 'Access denied: absolute paths not allowed' });
         }
         
-        const resolvedModelsDir = path.resolve(modelsDir);
-        const absModelPath = path.resolve(modelsDir, normalizedPath);
+        // A model file strictly inside modelsDir: the G-code goes beside it, so
+        // the folder itself would put the file next to the library, not in it
+        const absModelPath = resolveInside(modelsDir, normalizedPath);
         serverDebug('[G-code Save] Absolute model path:', absModelPath);
-        
-        // Validate absModelPath stays within modelsDir
-        if (!absModelPath.startsWith(resolvedModelsDir + path.sep) && absModelPath !== resolvedModelsDir) {
+        if (!absModelPath) {
           return res.status(403).json({ success: false, error: 'Access denied: path outside models directory' });
         }
         
@@ -2468,11 +2462,9 @@ app.post('/api/create-model-folder', express.json(), (req, res) => {
     // sanitize and validate: ensure folder is within modelsDir
     const modelsDir = getAbsoluteModelsPath();
     // Remove leading/trailing whitespace and slashes
-    let candidate = folder.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
-    // Resolve the absolute path of the target folder
-    const target = path.resolve(modelsDir, candidate);
-    // Ensure the target is within modelsDir
-    if (!target.startsWith(modelsDir)) {
+    const candidate = folder.trim().replace(/\\/g, '/').replace(/^\/+/, '').replace(/\/+$/, '');
+    const target = resolveInside(modelsDir, candidate, { allowRoot: true });
+    if (!target) {
       return res.status(400).json({ success: false, error: 'Invalid folder path' });
     }
     if (fs.existsSync(target)) return res.json({ success: true, created: false, path: path.relative(modelsDir, target).replace(/\\/g, '/') });
@@ -2774,9 +2766,8 @@ app.get('/api/load-model', async (req, res) => {
     safeLog('Resolved path for /api/load-model', { resolved: fullPath });
 
     // Ensure the path is within the models directory for security
-    const resolvedModelsDir = modelsDir.endsWith(path.sep) ? modelsDir : modelsDir + path.sep;
-    const resolvedFull = fullPath;
-    if (!resolvedFull.startsWith(modelsDir) && !resolvedFull.startsWith(resolvedModelsDir)) {
+    fullPath = resolveInside(modelsDir, fullPath);
+    if (!fullPath) {
       return res.status(403).json({ success: false, error: 'Access denied' });
     }
 
@@ -2815,22 +2806,23 @@ app.post('/api/delete-models', notWhileRewriting, async (req, res) => {
     return res.status(400).json({ success: false, error: 'No files provided' });
   }
   const modelsDir = getAbsoluteModelsPath();
-  const resolvedModelsDir = path.resolve(modelsDir);
   let deleted = [];
   let errors = [];
   const removedMedia = new Set();
   ensureModelIndex();
   // Sidecar -> listed id (or null) for everything these files belong to, taken up front
   const affected = new Map();
-  for (const file of files) {
-    const jsonPath = path.resolve(modelsDir, String(file))
+  // Only files inside the models folder take part, here and in the index below
+  const requested = files.map(file => [file, resolveInside(modelsDir, file)]);
+  for (const [, filePath] of requested) {
+    if (!filePath) continue;
+    const jsonPath = filePath
       .replace(/\.3mf$/i, '-munchie.json')
       .replace(/\.stl$/i, '-stl-munchie.json');
     affected.set(jsonPath, modelIndex.getIdForPath(jsonPath));
   }
-  files.forEach(file => {
-    const filePath = path.resolve(modelsDir, file);
-    if (!filePath.startsWith(resolvedModelsDir + path.sep) && filePath !== resolvedModelsDir) {
+  requested.forEach(([file, filePath]) => {
+    if (!filePath) {
       errors.push({ file, error: 'Access denied' });
       return;
     }
@@ -2881,10 +2873,9 @@ app.post('/api/verify-file', (req, res) => {
     if (s.startsWith('/')) s = s.substring(1);
 
     const modelsDir = getAbsoluteModelsPath();
-    const candidate = path.join(modelsDir, s);
-    // Ensure candidate path is within models dir
-    const resolved = path.resolve(candidate);
-    if (!resolved.startsWith(path.resolve(modelsDir))) {
+    // Ensure the path is within models dir
+    const resolved = resolveInside(modelsDir, path.join(modelsDir, s), { allowRoot: true });
+    if (!resolved) {
       return res.status(403).json({ success: false, error: 'Access denied' });
     }
 
@@ -2912,9 +2903,9 @@ app.get('/api/validate-3mf', async (req, res) => {
     const { parse3MF } = require('./dist-backend/utils/threeMFToJson');
     const modelsDir = getAbsoluteModelsPath();
     const normalizedFile = file.replace(/\\/g, '/').replace(/^\/+/, '');
-    const filePath = path.resolve(modelsDir, normalizedFile);
     // Containment check: reject paths that escape the models directory
-    if (!filePath.startsWith(path.resolve(modelsDir) + path.sep) && filePath !== path.resolve(modelsDir)) {
+    const filePath = resolveInside(modelsDir, normalizedFile);
+    if (!filePath) {
       return res.status(403).json({ error: 'Access denied' });
     }
 
@@ -3412,11 +3403,14 @@ app.post('/api/restore-munchie-files/upload', backupUpload.single('backupFile'),
   if (!req.file) {
     return res.status(400).json({ success: false, error: 'No backup file provided' });
   }
+  // multer names the file itself; checked all the same before it is opened or removed
+  const spooled = resolveInside(path.join(getBackupRoot(), '.uploads'), path.resolve(req.file.path));
+  if (!spooled) return res.status(400).json({ success: false, error: 'Invalid upload' });
   try {
     const { strategy, collectionsStrategy } = req.body;
-    await runRestore(res, () => backupStore.fileRecords(req.file.path), { strategy, collectionsStrategy });
+    await runRestore(res, () => backupStore.fileRecords(spooled), { strategy, collectionsStrategy });
   } finally {
-    try { fs.unlinkSync(req.file.path); } catch (e) { console.warn('[restore-upload] Could not remove the upload:', e.message); }
+    try { fs.unlinkSync(spooled); } catch (e) { console.warn('[restore-upload] Could not remove the upload:', e.message); }
   }
 });
 

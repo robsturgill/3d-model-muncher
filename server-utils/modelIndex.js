@@ -28,7 +28,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const { toMediaName, MEDIA_DIR_NAME } = require('./mediaStore');
-const { isSidecarName, makeYielder } = require('./fsUtils');
+const { isSidecarName, isInside, makeYielder } = require('./fsUtils');
 
 /** How long changes are collected before the cache file is rewritten. */
 const SAVE_DELAY_MS = 2000;
@@ -367,6 +367,7 @@ function* walk(directory, visit) {
 function isSidecarPath(key) {
   const relative = path.relative(modelsRoot, key);
   if (path.isAbsolute(relative)) return false; // another drive
+  if (!isInside(modelsRoot, key)) return false;
   const parts = relative.split(path.sep);
   const name = parts.pop();
   return isSidecarName(name) && !parts.includes(MEDIA_DIR_NAME);
