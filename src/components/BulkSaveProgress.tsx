@@ -19,6 +19,8 @@ export interface BulkSaveStatus {
   remaining: number;
   /** Saves aborted by Cancel or a timeout: the server may have written them anyway. */
   unanswered: number;
+  /** The run saves generated pictures, not an edit of the whole selection. */
+  generatedImages?: boolean;
 }
 
 interface BulkSaveProgressProps {

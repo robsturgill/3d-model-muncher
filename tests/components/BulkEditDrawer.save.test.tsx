@@ -32,6 +32,7 @@ beforeEach(() => {
   peak = 0;
   let open = 0;
   vi.mocked(toast).mockClear();
+  vi.mocked(toast.error).mockClear();
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'debug').mockImplementation(() => {});
   vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => new Promise((resolve, reject) => {
@@ -437,6 +438,70 @@ describe('BulkEditDrawer regenerate and generate images', () => {
     expect(calls).toHaveLength(0);
   });
 
+  async function generateImages() {
+    fireEvent.click(screen.getByRole('button', { name: 'Generate Images' }));
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Generate Images' })[1]); });
+    await waitFor(() => expect(calls).toHaveLength(1));
+  }
+  /** Each image is saved after the one before, so wait for every request. */
+  async function answerImages(count: number, answer: (call: Call, i: number) => Promise<void>) {
+    for (let i = 0; i < count; i++, answered++) {
+      await waitFor(() => expect(calls.length).toBeGreaterThan(i));
+      await answer(calls[i], i);
+    }
+  }
+
+  it('keeps the selection when some generated images fail to save, lists them and retries them', async () => {
+    vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
+    const { props, view } = setup(3);
+    const models = props.models.map(m => ({ ...m, userDefined: {} }));
+    view.rerender(<BulkEditDrawer {...props} models={models} />);
+    await generateImages();
+    await answerImages(3, (call, i) => (i === 1 ? call.fail('disk full') : call.ok()));
+
+    await waitFor(() => expect(screen.getByText('Saved 2 of 3, 1 failed')).toBeInTheDocument());
+    expect(screen.getByText('Generated images for 3 models.')).toBeInTheDocument();
+    expect(screen.getByText('Model 1')).toBeInTheDocument();
+    expect(screen.getByText('disk full')).toBeInTheDocument();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onBulkSaved.mock.calls[0]).toEqual([[expect.objectContaining({ id: 'm0' }), expect.objectContaining({ id: 'm2' })], { keepSelection: true }]);
+    // the model that was not saved must not look as if it has a picture
+    expect(models[1].userDefined).toEqual({});
+
+    await click('Retry failed (1)');
+    expect(calls[3].body).toEqual(calls[1].body);
+    answered = 3;
+    await answerAll();
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(props.onBulkUpdate).toHaveBeenCalledWith({}, 3);
+  });
+
+  it('sends only the pictures and their order, not the rest of what the user stored', async () => {
+    vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
+    const { props, view } = setup(1);
+    const userDefined = { description: 'mine', images: ['data:old'], imageOrder: ['user:0'] };
+    view.rerender(<BulkEditDrawer {...props} models={[{ ...props.models[0], userDefined } as any]} />);
+    // a model with a picture is skipped, so take its pictures out of the listing's view
+    userDefined.images = [];
+    userDefined.imageOrder = [];
+    await generateImages();
+    expect(calls[0].body.userDefined).toEqual({ images: ['data:image/png;base64,AAAA'], imageOrder: ['user:0'] });
+    await calls[0].ok();
+  });
+
+  it('merges what the server says it saved when an image retry succeeds', async () => {
+    vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
+    const { props } = setup(1);
+    await generateImages();
+    await answerImages(1, call => call.fail());
+    await waitFor(() => expect(screen.getByText('Saved 0 of 1, 1 failed')).toBeInTheDocument());
+    const refreshedModel = { id: 'm0', thumbnail: '/media/new.png' };
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ success: true, refreshedModel }) })));
+    await click('Retry failed (1)');
+    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(props.onBulkSaved.mock.calls.at(-1)![0]).toEqual([refreshedModel]);
+  });
+
   it('Cancel aborts the generated image being saved', async () => {
     vi.spyOn(RendererPool, 'captureModel').mockResolvedValue('data:image/png;base64,AAAA');
     const { props } = setup(2);
@@ -445,9 +510,11 @@ describe('BulkEditDrawer regenerate and generate images', () => {
     await waitFor(() => expect(calls).toHaveLength(1));
     await click('Cancel');
     expect(calls[0].signal?.aborted).toBe(true);
-    await waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    await waitFor(() => expect(screen.getByText('Stopped. Saved 0 of 1, 1 not saved')).toBeInTheDocument());
     expect(calls).toHaveLength(1);
     expect(toast.error).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: 'Save remaining (1)' })).toBeInTheDocument();
   });
 
   it('does not report generated images that failed to save', async () => {

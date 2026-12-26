@@ -146,6 +146,7 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 `BulkEditDrawer` saves one `/api/save-model` request per model, 4 at a time (`src/utils/runWithConcurrency.ts`), and stays open showing progress (`BulkSaveProgress`).
 
 - Each model's edit is worked out as it is saved (`SaveItem.edit`), from what was chosen when Save was pressed, so progress shows at once and a retry repeats the same change. Keep per-model work linear in the selection.
+- Generate Images saves one at a time; if any save fails, times out or is cancelled mid-request, the same panel lists it with retry and the selection stays.
 - `onBulkSaved(saved, { keepSelection: true })` merges what did save; `onBulkUpdate(updates, count)` (success toast, selection cleared) is called only when every model has been saved.
 - A save not answered within `BULK_SAVE_TIMEOUT_MS` (`src/constants/bulkSave.ts`) is aborted and listed as `timed out`. Cancel aborts the requests in flight. Aborted saves may have reached disk; sending them again is safe.
 - Failed or cancelled saves keep the selection. Nothing is persisted across a reload, so the browser warns before the tab is closed while saving.

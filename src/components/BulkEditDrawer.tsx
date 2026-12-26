@@ -72,6 +72,8 @@ interface SaveRun {
   savedBefore: number;
   updates: Partial<Model>;
   regenerated: boolean;
+  /** Saving generated pictures: what the server sends back replaces what was sent */
+  generatedImages?: boolean;
 }
 
 interface BulkEditDrawerProps {
@@ -539,12 +541,12 @@ export function BulkEditDrawer({
   // Generate image(s) for selected models that do not have images. This will
   // render a hidden ModelViewer3D (offscreen) and use canvas.toDataURL to capture
   // a PNG, then save into the model's userDefined.images and persist via saveModelToFile.
-  const handleGenerateImages = async (): Promise<Model[]> => {
-    if (isGeneratingImages) return [];
+  const handleGenerateImages = async (): Promise<{ saved: Model[]; unsaved: number }> => {
+    if (isGeneratingImages) return { saved: [], unsaved: 0 };
     const toProcess = models.filter(m => !modelHasImage(m));
     if (toProcess.length === 0) {
       setFieldSelection(prev => ({ ...prev, generateImages: false }));
-      return [];
+      return { saved: [], unsaved: 0 };
     }
 
     // Use the RendererPool to perform offscreen captures; it serializes use of the
@@ -556,7 +558,9 @@ export function BulkEditDrawer({
     setGenerateProgress({ current: 0, total: toProcess.length });
 
     const savedModels: Model[] = [];
-    let notSaved = 0;
+    const failed: { item: SaveItem; reason: string }[] = [];
+    const stopped: SaveItem[] = [];
+    let timedOut = 0;
     for (let i = 0; i < toProcess.length; i++) {
       // Check if user requested cancellation
       if (cancelImageGenerationRef.current) {
@@ -584,7 +588,8 @@ export function BulkEditDrawer({
       }
 
       const updatedModel = { ...model } as Model;
-      if (!updatedModel.userDefined || typeof updatedModel.userDefined !== 'object') updatedModel.userDefined = {} as any;
+      // A copy: a picture that fails to save must not show up on the model
+      updatedModel.userDefined = (typeof model.userDefined === 'object' ? { ...model.userDefined } : {}) as any;
       const existingImages = Array.isArray((updatedModel.userDefined as any).images) ? (updatedModel.userDefined as any).images : [];
       (updatedModel.userDefined as any).images = [...existingImages, dataUrl];
       const imageOrder = Array.isArray((updatedModel.userDefined as any).imageOrder) ? (updatedModel.userDefined as any).imageOrder : [];
@@ -602,24 +607,46 @@ export function BulkEditDrawer({
       console.debug(`[BulkEdit] Saving image for model: ${updatedModel.name}, filePath: ${updatedModel.filePath}, imagesCount:`, (updatedModel.userDefined as any).images?.length || 0);
 
       // Save the model and collect the authoritative saved model for caller to consume
-      const saveResult: any = await saveModelToFile(updatedModel, model);
+      // Compared with the same userDefined, so that only the pictures and their order are sent
+      const saveResult: any = await saveModelToFile(updatedModel, { ...model, userDefined: updatedModel.userDefined });
       let modelForParent: Model = updatedModel;
       if (saveResult && saveResult.success && saveResult.refreshedModel) {
         modelForParent = saveResult.refreshedModel as Model;
       }
       if (saveResult?.success) savedModels.push(modelForParent);
-      else if (!saveResult?.cancelled) notSaved++;
+      else {
+        const item: SaveItem = { model, edit: () => updatedModel };
+        if (saveResult?.cancelled) stopped.push(item);
+        else failed.push({ item, reason: saveResult?.error || 'Failed to save model' });
+        if (saveResult?.timedOut) timedOut++;
+      }
       setGenerateProgress({ current: i + 1, total: toProcess.length });
     }
 
     setIsGeneratingImages(false);
     setFieldSelection(prev => ({ ...prev, generateImages: false }));
-    if (notSaved > 0) {
-      toast.error(`${notSaved} generated image${notSaved > 1 ? 's' : ''} could not be saved`);
+    if (failed.length > 0) {
+      toast.error(`${failed.length} generated image${failed.length > 1 ? 's' : ''} could not be saved`);
     }
 
-    // If the user requested close while generation ran, or cancelled, close now
-    if (closeRequestedWhileGenerating || cancelImageGenerationRef.current) {
+    // What was not saved stays listed, with the same retry as any other bulk save
+    const unsaved = [...failed.map(f => f.item), ...stopped];
+    if (unsaved.length > 0) {
+      const total = savedModels.length + unsaved.length;
+      retryRef.current = { items: unsaved, total, savedBefore: savedModels.length, updates: {}, regenerated: false, generatedImages: true };
+      setSaveStatus({
+        running: false, cancelRequested: false, total, saved: savedModels.length,
+        failed: failed.map(({ item, reason }) => ({ id: uniqueKeyForModel(item.model), name: item.model.name, reason })),
+        failedCount: failed.length,
+        remaining: unsaved.length,
+        unanswered: stopped.length + timedOut,
+        generatedImages: true,
+      });
+      setCloseRequestedWhileGenerating(false);
+      cancelImageGenerationRef.current = false;
+      setCancelRequested(false);
+    } else if (closeRequestedWhileGenerating || cancelImageGenerationRef.current) {
+      // The user requested close while generation ran, or cancelled: close now
       setCloseRequestedWhileGenerating(false);
       cancelImageGenerationRef.current = false;
       setCancelRequested(false);
@@ -630,7 +657,7 @@ export function BulkEditDrawer({
       }
     }
 
-    return savedModels;
+    return { saved: savedModels, unsaved: unsaved.length };
   };
 
   const runSaves = async (run: SaveRun) => {
@@ -638,7 +665,7 @@ export function BulkEditDrawer({
     cancelSaveRef.current = false;
     const status: BulkSaveStatus = {
       running: true, cancelRequested: false, total, saved: savedBefore,
-      failed: [], failedCount: 0, remaining: items.length, unanswered: 0,
+      failed: [], failedCount: 0, remaining: items.length, unanswered: 0, generatedImages: run.generatedImages,
     };
     setSaveStatus(status);
 
@@ -655,7 +682,9 @@ export function BulkEditDrawer({
       if (result?.timedOut) timedOut++;
       if (!result?.success) throw new Error(result?.error || 'Failed to save model');
       // The sidecar path is only for the request; listings keep the model file's path
-      savedModels.push({ ...updated, filePath: model.filePath });
+      savedModels.push(run.generatedImages && result.refreshedModel
+        ? result.refreshedModel as Model
+        : { ...updated, filePath: model.filePath });
     }, {
       shouldStop: () => cancelSaveRef.current,
       onProgress: (ok, bad) => setSaveStatus(prev => prev && { ...prev, saved: savedBefore + ok, failedCount: bad - stopped }),
@@ -686,6 +715,7 @@ export function BulkEditDrawer({
       failedCount: failed.length,
       remaining: remaining.length,
       unanswered: stopped + timedOut,
+      generatedImages: run.generatedImages,
     });
 
     if (remaining.length === 0) {
@@ -1078,7 +1108,9 @@ export function BulkEditDrawer({
               Bulk Edit Models
             </SheetTitle>
             <SheetDescription className="text-muted-foreground">
-              Changes to {saveStatus.total} selected models.
+              {saveStatus.generatedImages
+                ? `Generated images for ${saveStatus.total} models.`
+                : `Changes to ${saveStatus.total} selected models.`}
             </SheetDescription>
           </SheetHeader>
           <BulkSaveProgress
@@ -1861,9 +1893,9 @@ export function BulkEditDrawer({
                   <div className="flex items-start gap-2">
                     <Button
                       onClick={async () => {
-                        const saved = await handleGenerateImages();
+                        const { saved, unsaved } = await handleGenerateImages();
                         if (onBulkSaved) {
-                          await onBulkSaved(saved);
+                          await onBulkSaved(saved, unsaved > 0 ? { keepSelection: true } : undefined);
                         } else if (onRefresh) {
                           await onRefresh();
                         }
