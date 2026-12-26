@@ -1105,13 +1105,6 @@ app.post('/api/save-model', async (req, res) => {
         absoluteFilePath = filePath;
       }
 
-    // Require relative filePath and ensure the target is inside the configured models directory
-    if (path.isAbsolute(filePath) && !(filePath && filePath.startsWith('./') === false)) {
-      // If the client sent an absolute filePath string, reject it outright for safety
-      console.warn('Rejected absolute filePath in /api/save-model:', filePath);
-      return res.status(400).json({ success: false, error: 'Absolute file paths are not allowed' });
-    }
-
     // Everything below uses the checked path, never the one from the request
     const checkedPath = resolveInside(getAbsoluteModelsPath(), absoluteFilePath);
     if (!checkedPath) {
