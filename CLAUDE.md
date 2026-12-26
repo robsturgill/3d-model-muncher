@@ -149,6 +149,8 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - Generate Images saves one at a time; if any save fails, times out or is cancelled mid-request, the same panel lists it with retry and the selection stays.
 - `onBulkSaved(saved, { keepSelection: true })` merges what did save and re-requests the grid page, so models that no longer match the filter leave it; `onBulkUpdate(updates, count)` (success toast, selection cleared) is called only when every model has been saved.
 - A save not answered within `BULK_SAVE_TIMEOUT_MS` (`src/constants/bulkSave.ts`) is aborted and listed as `timed out`. Cancel aborts the requests in flight. Aborted saves may have reached disk; sending them again is safe.
+- Screen readers hear a separate hidden status (start, each tenth, end); keep the heading free of live roles.
+- If Regenerate reports any failure, the list is re-read, the toast carries the server's message and first error, and no other edit is applied.
 - Failed or cancelled saves keep the selection. Nothing is persisted across a reload, so the browser warns before the tab is closed while saving.
 
 ### G-code Integration
