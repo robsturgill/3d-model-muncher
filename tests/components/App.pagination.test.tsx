@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { act, render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { toast } from 'sonner';
 import App from '../../src/App';
 import { ConfigManager } from '../../src/utils/configManager';
@@ -38,7 +38,11 @@ const json = (body: unknown, status = 200) => ({ ok: status < 400, status, json:
 
 function answer(url: URL, init?: RequestInit) {
   if (url.pathname === '/api/save-model') {
-    saved.push(JSON.parse(String(init!.body)));
+    const body = JSON.parse(String(init!.body));
+    saved.push(body);
+    // Kept, so that the next listing shows it
+    const { id, filePath: _sidecar, ...changes } = body;
+    library = library.map(m => (m.id === id ? { ...m, ...changes } : m));
     return json({ success: true });
   }
   if (url.pathname === '/api/models/delete') {
@@ -382,6 +386,23 @@ describe('App paging guards', () => {
     // The models that were saved the first time kept their first tag
     expect(saved.find(body => body.id === 'm000').tags).toEqual(['rare', 'new', 'newer']);
     expect(saved.find(body => body.id === 'm001').tags).toEqual(['rare', 'newer']);
+  }, 20000);
+
+  it('takes models that no longer match the filter off the grid after a bulk save', async () => {
+    await start();
+    fireEvent.click(screen.getAllByText('rare')[0]);
+    await waitFor(() => expect(rows()).toHaveLength(5));
+    enterSelectionMode();
+    selectVisible();
+
+    fireEvent.click(screen.getByTestId('selection-mode-edit-button'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Tags' }));
+    fireEvent.click(within(screen.getByRole('dialog')).getByText('rare'));
+    fireEvent.click(screen.getAllByRole('button', { name: 'Save Changes' })[0]);
+
+    await waitFor(() => expect(toast).toHaveBeenCalledWith('Updated 5 models', expect.anything()));
+    await waitFor(() => expect(rows()).toHaveLength(0));
+    expect(screen.getAllByText('No items found').length).toBeGreaterThan(0);
   }, 20000);
 
   it('does not open bulk edit when the other pages cannot be re-read', async () => {

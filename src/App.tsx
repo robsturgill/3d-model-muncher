@@ -674,6 +674,9 @@ function AppContent() {
 
     patchModels(m => updatedMap.has(m.id) ? { ...m, ...(updatedMap.get(m.id) as Model) } : m);
     void meta.reload();
+    // The server filters the grid, so ask again: an edit can take models out of the filter.
+    // (A collection view filters its members here and needs no request.)
+    void pageList.reload();
 
     // A bulk save that is partly done leaves the selection for a retry
     if (options?.keepSelection) return;
