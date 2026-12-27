@@ -223,6 +223,13 @@ Each `.3mf` or `.stl` file gets a `-munchie.json` sidecar. On metadata regenerat
 - Sidecars are replaced through a temporary file and rename, never written in place (conversion snapshots are hard links).
 - A list entry has no picture arrays. The drawer only allows editing once the full model has loaded.
 
+### Paths from requests
+- Resolve any path that comes from a request or a backup with `resolveInside(root, value)` (`server-utils/safePath.js`) and give the file system **the returned value**, never the input. It returns null for NUL bytes, anything outside `root`, anything reached through a linked folder that leads out of it (linked folders are not listed in the library; linked files are followed), and paths over 4096 characters or 256 folders. CodeQL reads its plain `startsWith` as the guard, so keep that shape.
+- Answer 400 to an oversized path (`isOversizedPath`) before doing anything else with it. In a loop over a request's list, `await` a yielder between entries.
+- Code that writes a file in place must also refuse a link (`isLink`): a linked file is followed, so the write would land wherever it leads.
+- `/api/save-model` writes only `.json` sidecars.
+- Never put request data in the format string of a `console.*` call: use `'%s'` and pass it as an argument.
+
 ### Docker
 
 Multi-stage Dockerfile: builder stage (`npm run build` + `npm run build:backend`), then production stage copies `build/`, `dist-backend/`, `server.js`, and `server-utils/`. The backend serves both the API and the frontend static files from a single port (3001).
