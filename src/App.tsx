@@ -1395,13 +1395,13 @@ function AppContent() {
                 and undo that conversion.
               </p>
 
-              <h3 className="text-lg font-semibold mb-2">v0.18.x — Release updates</h3>
+              <h3 className="text-lg font-semibold mb-2">v1.0 — Release updates</h3>
               <ul className="list-disc pl-5 list-outside space-y-1.5">
-                <li><strong>Groups inside collections</strong> — Open a collection, select a set of variants, and bundle them into a named group. The group shows as one expandable row, so a collection full of scaled copies of the same model stays readable. Groups can be renamed, and ungrouping keeps every model in the collection.</li>
-                <li><strong>Filter by collection</strong> — A new Collection dropdown in the sidebar narrows the library to a single collection's models.</li>
-                <li><strong>Collection covers</strong> — Collections without a cover image now show a collage of their members' thumbnails instead of a plain folder icon. A cover you upload yourself still takes priority.</li>
-                <li><strong>Add to a collection while uploading</strong> — The upload dialog can drop everything you just uploaded straight into an existing collection, and the Collections page has a New Collection button for starting an empty one.</li>
-                <li><strong>Add to Collection from a model</strong> — The model details drawer can now create a new collection as well as add to an existing one.</li>
+                <li><strong>Faster large libraries</strong> — The server keeps an index, so the grid pages, filters and sorts without loading every picture first.</li>
+                <li><strong>Pictures stored as files</strong> — New, uploaded and saved models keep their pictures in <code>.munchie_media</code>. Settings → Backup can check, convert and undo.</li>
+                <li><strong>Fuller backups</strong> — Backups include pictures and collections. A restore is checked first and keeps what it replaces.</li>
+                <li><strong>Bulk edit shows progress</strong> — It stays open while it saves, with Cancel, a list of failures and Retry.</li>
+                <li><strong>Fixes</strong> — File names containing <code>#</code> or <code>%</code>, <code>.STL</code> files in Regenerate and Scan, and stricter checks on file and folder paths.</li>
               </ul>
             </div>
 
