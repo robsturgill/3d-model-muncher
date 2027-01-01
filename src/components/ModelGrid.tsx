@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, useCallback, useRef } from "react";
 import { Model } from "../types/model";
 import { AppConfig } from "../types/config";
 import type { Collection } from "../types/collection";
@@ -9,9 +9,9 @@ import { ConfigManager } from "../utils/configManager";
 import { ScrollArea } from "./ui/scroll-area";
 import { Button } from "./ui/button";
 import { Slider } from "./ui/slider";
-import { LayoutGrid, List, Sliders } from "lucide-react";
+import { LayoutGrid, List, Sliders, ChevronLeft, ChevronRight } from "lucide-react";
 import CollectionEditDrawer from "./CollectionEditDrawer";
-import { SortKey, getModelTimestamp, getCollectionTimestamp } from "../utils/sortUtils";
+import { SortKey, compareBySort } from "../utils/sortUtils";
 import { SelectionModeControls } from "./SelectionModeControls";
 import { ModelListRow } from "./ModelListRow";
 
@@ -35,6 +35,16 @@ interface ModelGridProps {
   config?: AppConfig | null;
   // When provided and not 'none', collections will be interleaved with models per sort
   sortBy?: SortKey;
+  // Pagination
+  currentPage?: number;
+  pageSize?: number;
+  onPageChange?: (page: number) => void;
+  // Set when the server pages the library: `models` is then one page, already
+  // filtered and sorted, out of this many matches
+  totalCount?: number;
+  isLoading?: boolean;
+  // Selects every match, on all pages
+  onSelectAllMatching?: () => void;
 }
 
 type ViewMode = 'grid' | 'list';
@@ -76,8 +86,16 @@ export function ModelGrid({
   onBulkEdit,
   onBulkDelete,
   config: providedConfig,
-  sortBy = 'none'
+  sortBy = 'none',
+  currentPage = 1,
+  pageSize = 50,
+  onPageChange,
+  totalCount,
+  isLoading = false,
+  onSelectAllMatching,
 }: ModelGridProps) {
+  const isServerPaged = totalCount !== undefined;
+  const contentRef = useRef<HTMLDivElement>(null);
   // Prefer the provided app config (passed from App) so changes propagate immediately.
   // Fall back to loading from ConfigManager for standalone usage.
   const config = providedConfig ?? ConfigManager.loadConfig();
@@ -177,30 +195,36 @@ export function ModelGrid({
       ...collections.filter(Boolean).map(c => ({ kind: 'collection', data: c } as Item)),
       ...models.map(m => ({ kind: 'model', data: m } as Item)),
     ];
-    const getName = (it: Item) => (it.kind === 'collection' ? it.data.name : it.data.name) || '';
-    const getTime = (it: Item) => it.kind === 'collection' ? getCollectionTimestamp(it.data) : getModelTimestamp(it.data);
-    items.sort((a, b) => {
-      switch (sortBy) {
-        case 'name_asc':
-          return getName(a).localeCompare(getName(b));
-        case 'name_desc':
-          return getName(b).localeCompare(getName(a));
-        case 'modified_asc': {
-          const ta = getTime(a), tb = getTime(b);
-          if (ta !== tb) return ta - tb;
-          return getName(a).localeCompare(getName(b));
-        }
-        case 'modified_desc': {
-          const ta = getTime(a), tb = getTime(b);
-          if (ta !== tb) return tb - ta;
-          return getName(a).localeCompare(getName(b));
-        }
-        default:
-          return 0;
-      }
-    });
+    items.sort((a, b) => compareBySort(a.data, b.data, sortBy));
     return items;
   }, [collections, models, sortBy]);
+
+  // --- Pagination ---
+  const totalModels = totalCount ?? models.length;
+  const totalPages = pageSize > 0 ? Math.ceil(totalModels / pageSize) : 1;
+  const safePage = Math.max(1, Math.min(currentPage, totalPages || 1));
+
+  // Paginate models: slice to current page
+  const paginatedModels = useMemo(() => {
+    if (isServerPaged || pageSize <= 0 || totalModels === 0) return models;
+    const start = (safePage - 1) * pageSize;
+    return models.slice(start, start + pageSize);
+  }, [models, safePage, pageSize, totalModels, isServerPaged]);
+
+  // Also paginate unifiedItems if sorting is active
+  const paginatedUnifiedItems = useMemo(() => {
+    if (isServerPaged || !unifiedItems || pageSize <= 0) return unifiedItems;
+    const start = (safePage - 1) * pageSize;
+    return unifiedItems.slice(start, start + pageSize);
+  }, [unifiedItems, safePage, pageSize, isServerPaged]);
+
+  const handlePageChange = useCallback((page: number) => {
+    onPageChange?.(page);
+    // Scroll to top of the grid
+    // This grid's own viewport: the sidebar has a scroll area too
+    const scrollArea = contentRef.current?.closest('[data-radix-scroll-area-viewport]');
+    if (scrollArea) scrollArea.scrollTop = 0;
+  }, [onPageChange]);
 
   return (
     <div className="h-full flex flex-col">
@@ -209,8 +233,10 @@ export function ModelGrid({
           <div className="flex items-center justify-between gap-4 flex-wrap">
           <div className="flex items-center gap-4 flex-wrap">
             <p className="text-muted-foreground text-sm font-medium">
-              {models.length > 0
-                ? `${models.length} model${models.length !== 1 ? 's' : ''} found`
+              {totalModels > 0
+                ? totalPages > 1
+                  ? `${totalModels} model${totalModels !== 1 ? 's' : ''} \u00B7 page ${safePage} of ${totalPages}`
+                  : `${totalModels} model${totalModels !== 1 ? 's' : ''} found`
                 : collections.length > 0
                 ? `${collections.length} collection${collections.length !== 1 ? 's' : ''}`
                 : 'No items found'}
@@ -280,8 +306,18 @@ export function ModelGrid({
       
       {/* Scrollable content */}
       <ScrollArea className="flex-1 min-h-0">
-        <div className="p-4 lg:p-6 pb-8 lg:pb-12">
-          {(models.length === 0 && collections.length === 0) ? (
+        <div ref={contentRef} className="p-4 lg:p-6 pb-8 lg:pb-12">
+          {isSelectionMode && onSelectAllMatching && totalPages > 1 && (
+            <div className="flex flex-wrap items-center gap-2 mb-4 text-sm text-muted-foreground">
+              <span>Selection is kept across pages.</span>
+              <Button variant="outline" size="sm" onClick={onSelectAllMatching}>
+                Select all {totalModels} matching models
+              </Button>
+            </div>
+          )}
+          {isLoading && models.length === 0 ? (
+            <div className="py-16 text-center text-muted-foreground text-sm">Loading models…</div>
+          ) : (models.length === 0 && collections.length === 0) ? (
             <div className="flex flex-col items-center justify-center py-16 text-center">
               <h2 className="font-semibold text-lg">No items found</h2>
               <p className="text-muted-foreground text-sm">Try adjusting your search or filters</p>
@@ -293,8 +329,8 @@ export function ModelGrid({
             </div>
           ) : viewMode === 'grid' ? (
             <div className={`grid ${getGridClasses(gridDensity[0])} gap-4 lg:gap-6`}>
-              {unifiedItems ? (
-                unifiedItems.map((it, idx) => {
+              {paginatedUnifiedItems ? (
+                paginatedUnifiedItems.map((it, idx) => {
                   if (it.kind === 'collection') {
                     const c = it.data;
                     return (
@@ -336,25 +372,28 @@ export function ModelGrid({
                       onDeleted={() => onCollectionChanged?.()}
                     />
                   ))}
-                  {models.map((model, index) => (
-                    <ModelCard
-                      key={model.id}
-                      model={model}
-                      onClick={(e) => handleModelInteraction(e, model, index)}
-                      isSelectionMode={isSelectionMode}
-                      isSelected={selectedModelIds.includes(model.id)}
-                      onSelectionChange={(id, shiftKey) => onModelSelection?.(id, { index, shiftKey })}
-                      config={config}
-                    />
-                  ))}
+                  {paginatedModels.map((model, idx) => {
+                    const index = modelIndexMap.get(model.id) ?? idx;
+                    return (
+                      <ModelCard
+                        key={model.id}
+                        model={model}
+                        onClick={(e) => handleModelInteraction(e, model, index)}
+                        isSelectionMode={isSelectionMode}
+                        isSelected={selectedModelIds.includes(model.id)}
+                        onSelectionChange={(id, shiftKey) => onModelSelection?.(id, { index, shiftKey })}
+                        config={config}
+                      />
+                    );
+                  })}
                 </>
               )}
             </div>
           ) : (
             /* List View */
             <div className="space-y-3">
-              {unifiedItems ? (
-                unifiedItems.map((it, idx) => {
+              {paginatedUnifiedItems ? (
+                paginatedUnifiedItems.map((it, idx) => {
                   if (it.kind === 'collection') {
                     const c = it.data;
                     return (
@@ -396,19 +435,76 @@ export function ModelGrid({
                       onDeleted={() => onCollectionChanged?.()}
                     />
                   ))}
-                  {models.map((model, index) => (
-                    <ModelListRow
-                      key={model.id}
-                      model={model}
-                      isSelectionMode={isSelectionMode}
-                      isSelected={selectedModelIds.includes(model.id)}
-                      onClick={(e) => handleModelInteraction(e, model, index)}
-                      onCheckboxClick={(e) => handleCheckboxClick(e, model.id, index)}
-                      config={providedConfig}
-                    />
-                  ))}
+                  {paginatedModels.map((model, idx) => {
+                    const index = modelIndexMap.get(model.id) ?? idx;
+                    return (
+                      <ModelListRow
+                        key={model.id}
+                        model={model}
+                        isSelectionMode={isSelectionMode}
+                        isSelected={selectedModelIds.includes(model.id)}
+                        onClick={(e) => handleModelInteraction(e, model, index)}
+                        onCheckboxClick={(e) => handleCheckboxClick(e, model.id, index)}
+                        config={providedConfig}
+                      />
+                    );
+                  })}
                 </>
               )}
+            </div>
+          )}
+          {/* Pagination Controls */}
+          {totalPages > 1 && (
+            <div className="flex items-center justify-center gap-2 py-4 border-t bg-card/50">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handlePageChange(safePage - 1)}
+                disabled={safePage <= 1}
+                className="gap-1"
+              >
+                <ChevronLeft className="h-4 w-4" />
+                Previous
+              </Button>
+              <div className="flex items-center gap-1">
+                {/* Show page numbers with ellipsis for large page counts */}
+                {Array.from({ length: Math.min(totalPages, 7) }, (_, i) => {
+                  let pageNum: number;
+                  if (totalPages <= 7) {
+                    pageNum = i + 1;
+                  } else if (safePage <= 4) {
+                    pageNum = i < 5 ? i + 1 : i === 5 ? -1 : totalPages;
+                  } else if (safePage >= totalPages - 3) {
+                    pageNum = i === 0 ? 1 : i === 1 ? -1 : totalPages - (6 - i);
+                  } else {
+                    pageNum = i === 0 ? 1 : i === 1 ? -1 : i <= 4 ? safePage + (i - 3) : i === 5 ? -1 : totalPages;
+                  }
+                  if (pageNum === -1) {
+                    return <span key={`ellipsis-${i}`} className="px-2 text-muted-foreground">...</span>;
+                  }
+                  return (
+                    <Button
+                      key={pageNum}
+                      variant={pageNum === safePage ? 'default' : 'outline'}
+                      size="sm"
+                      className="w-9 h-9 p-0"
+                      onClick={() => handlePageChange(pageNum)}
+                    >
+                      {pageNum}
+                    </Button>
+                  );
+                })}
+              </div>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => handlePageChange(safePage + 1)}
+                disabled={safePage >= totalPages}
+                className="gap-1"
+              >
+                Next
+                <ChevronRight className="h-4 w-4" />
+              </Button>
             </div>
           )}
         </div>

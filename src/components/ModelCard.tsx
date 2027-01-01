@@ -16,7 +16,7 @@ import { getLabel } from "../constants/labels";
 import type { AppConfig } from "../types/config";
 import { ImageWithFallback } from "./ImageWithFallback";
 import { resolveModelThumbnail } from "../utils/thumbnailUtils";
-import { triggerDownload, normalizeModelPath } from "../utils/downloadUtils";
+import { triggerDownload } from "../utils/downloadUtils";
 
 interface ModelCardProps {
   model: Model;
@@ -53,17 +53,9 @@ export function ModelCard({
   };
 
   const downloadUrl = (url: string, e?: React.MouseEvent) => {
+    // Stop React's own bubbling, or the card opens behind the menu
     e?.stopPropagation();
-    // reuse normalization helper when building menu items' download links
-  const resolved = normalizeModelPath(url);
-  if (!resolved) return;
-  const fileName = resolved.split(/[/\\]/).pop() || '';
-    const link = document.createElement('a');
-    link.href = resolved;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    triggerDownload(url);
   };
 
   const thumbnailSrc = resolveModelThumbnail(model);

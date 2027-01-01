@@ -18,6 +18,7 @@ type ModelEntry = {
   name: string;
   description?: string;
   thumbnail?: string;
+  thumbnailUrl?: string;
   category?: string;
   filePath?: string;
   modelUrl?: string;
@@ -47,7 +48,7 @@ export default function ExperimentalTab({ categories: propCategories }: Experime
   useEffect(() => {
     // Fetch models from backend API. Expecting `/api/models` to return an array of model metadata objects.
     setLoading(true);
-    fetch("/api/models")
+    fetch("/api/models?pageSize=0")
       .then((res) => res.json())
       .then((data) => {
         // Normalize to ModelEntry where possible
@@ -58,6 +59,8 @@ export default function ExperimentalTab({ categories: propCategories }: Experime
             description: m.description ?? m.desc ?? "",
             // keep thumbnail compatibility but also preserve parsedImages/userDefined so resolver can work
             thumbnail: m.thumbnail ?? m.image ?? m.preview ?? undefined,
+            // The listing carries no picture data, only this address
+            thumbnailUrl: m.thumbnailUrl || undefined,
             parsedImages: Array.isArray(m.parsedImages) ? m.parsedImages : (Array.isArray(m.parsed_images) ? m.parsed_images : []),
             userDefined: (m.userDefined && typeof m.userDefined === 'object') ? m.userDefined : (m.user_defined && typeof m.user_defined === 'object' ? m.user_defined : undefined),
             images: Array.isArray(m.images) ? m.images : undefined,

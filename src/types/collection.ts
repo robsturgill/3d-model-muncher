@@ -20,7 +20,7 @@ export interface Collection {
   // Optional: user categorization and tags for the collection itself
   category?: string;
   tags?: string[];
-  // Optional gallery images for the collection (data URLs)
+  // Optional gallery images: /api/media/ URLs; new ones are sent as data URLs
   images?: string[];
   created?: string;
   lastModified?: string;

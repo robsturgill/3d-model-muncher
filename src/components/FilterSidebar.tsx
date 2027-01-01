@@ -33,6 +33,8 @@ interface FilterSidebarProps {
   onSettingsClick: () => void;
   categories: Category[];
   models: Model[];
+  // Tags to offer when `models` is only part of what is being filtered
+  availableTags?: string[];
   collections?: Collection[];
   showCollectionFilter?: boolean;
   initialFilters?: {
@@ -66,6 +68,7 @@ export function FilterSidebar({
   onSettingsClick,
   categories,
   models,
+  availableTags: knownTags,
   collections = [],
   showCollectionFilter = true
   , initialFilters
@@ -140,7 +143,7 @@ export function FilterSidebar({
     return Array.from(tagSet).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
   };
 
-  const availableTags = getAllTags();
+  const availableTags = knownTags ?? getAllTags();
   const remainingTagCount = Math.max(availableTags.length - TAG_DISPLAY_LIMIT, 0);
   const displayedTags = showAllTags ? availableTags : availableTags.slice(0, TAG_DISPLAY_LIMIT);
 

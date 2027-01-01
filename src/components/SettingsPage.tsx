@@ -1437,6 +1437,8 @@ export function SettingsPage({
       // Remove from UI
       const updatedModels = removeDuplicates(models, group, keepModelId);
       onModelsUpdate(updatedModels);
+      // The server pruned the deleted ids from collections; have App reload them
+      window.dispatchEvent(new Event('collection-updated'));
       // Update duplicate groups
       const updatedGroups = duplicateGroups.filter(g => g.hash !== group.hash);
       setDuplicateGroups(updatedGroups);
@@ -1531,6 +1533,16 @@ export function SettingsPage({
 
   const stats = getTagStats();
 
+  // Re-read the list after metadata files were rewritten on the server
+  const reloadModels = async () => {
+    try {
+      const response = await fetch('/api/models?pageSize=0');
+      if (response.ok) onModelsUpdate(await response.json());
+    } catch (error) {
+      console.error('Failed to reload models:', error);
+    }
+  };
+
   // Backup and restore functions
   const handleCreateBackup = async () => {
     setSaveStatus('saving');
@@ -1599,56 +1611,27 @@ export function SettingsPage({
     setStatusMessage('Restoring from backup file...');
 
     try {
-      if (file.name.endsWith('.gz')) {
-        // Use file upload for gzipped files
-        const formData = new FormData();
-        formData.append('backupFile', file);
-        formData.append('strategy', restoreStrategy);
+      // Always uploaded as a file: with pictures, backups outgrow a JSON request
+      const formData = new FormData();
+      formData.append('backupFile', file);
+      formData.append('strategy', restoreStrategy);
+      formData.append('collectionsStrategy', collectionsRestoreStrategy);
+      const response = await fetch('/api/restore-munchie-files/upload', {
+        method: 'POST',
+        body: formData
+      });
 
-        // Include collections strategy in upload restore
-        formData.append('collectionsStrategy', collectionsRestoreStrategy);
-        const response = await fetch('/api/restore-munchie-files/upload', {
-          method: 'POST',
-          body: formData
-        });
+      const result = await response.json();
 
-        const result = await response.json();
-
-        if (!result.success) {
-          throw new Error(result.error || 'Restore failed');
-        }
-
-        setSaveStatus('saved');
-        setStatusMessage(`Restore completed: ${result.summary}`);
-        console.log('Restore results:', result);
-        
-      } else {
-        // Handle plain JSON files
-        const buffer = await file.arrayBuffer();
-        const backupData = new TextDecoder().decode(buffer);
-
-        // Send restore request to backend
-        const response = await fetch('/api/restore-munchie-files', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            backupData,
-            strategy: restoreStrategy,
-            collectionsStrategy: collectionsRestoreStrategy
-          })
-        });
-
-        const result = await response.json();
-
-        if (!result.success) {
-          throw new Error(result.error || 'Restore failed');
-        }
-
-        setSaveStatus('saved');
-        setStatusMessage(`Restore completed: ${result.summary}`);
-        console.log('Restore results:', result);
+      // A partly failed restore has a summary, and has changed files
+      if (!result.success && !result.summary) {
+        throw new Error(result.error || 'Restore failed');
       }
-      
+
+      setSaveStatus(result.success ? 'saved' : 'error');
+      setStatusMessage(result.success ? `Restore completed: ${result.summary}` : result.error);
+      console.log('Restore results:', result);
+      await reloadModels();
     } catch (error) {
       setSaveStatus('error');
       setStatusMessage('Failed to restore from backup');
@@ -1759,6 +1742,7 @@ export function SettingsPage({
             {/* Backup Tab */}
             {selectedTab === 'backup' && (
               <BackupTab
+                onLibraryChanged={reloadModels}
                 models={models}
                 backupHistory={backupHistory}
                 onCreateBackup={handleCreateBackup}

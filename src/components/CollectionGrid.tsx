@@ -1,3 +1,4 @@
+import { toast } from 'sonner';
 import { useEffect, useMemo, useState } from 'react';
 import type { MouseEvent } from 'react';
 import { ArrowLeft, ChevronDown, MoreVertical, Pencil, Trash2 } from 'lucide-react';
@@ -181,6 +182,7 @@ export default function CollectionGrid({
       onCollectionChanged?.();
     } catch (error) {
       console.error('Failed to ungroup collection items:', error);
+      toast.error(error instanceof Error ? error.message : 'Failed to ungroup collection items');
     } finally {
       setIsUngrouping(false);
     }

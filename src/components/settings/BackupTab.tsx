@@ -5,12 +5,15 @@ import { useState } from "react";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../ui/select";
 import { Label } from "../ui/label";
 import { Separator } from "../ui/separator";
+import { ImageMigrationPanel } from "./ImageMigrationPanel";
 
 interface BackupTabProps {
   models: any[];
   backupHistory: Array<{ name: string; timestamp: string; size: number; fileCount: number }>;
   onCreateBackup: () => Promise<void>;
   onRestoreFromFile: (strategy: 'hash-match' | 'path-match' | 'force', collectionsStrategy: 'merge' | 'replace') => void;
+  /** Called after a conversion or its undo has rewritten metadata files */
+  onLibraryChanged?: () => void;
 }
 
 export function BackupTab({
@@ -18,6 +21,7 @@ export function BackupTab({
   backupHistory,
   onCreateBackup,
   onRestoreFromFile,
+  onLibraryChanged,
 }: BackupTabProps) {
   const [isCreatingBackup, setIsCreatingBackup] = useState(false);
   const [isRestoring, setIsRestoring] = useState(false);
@@ -52,7 +56,7 @@ export function BackupTab({
           </CardTitle>
           <CardDescription>
             Create rolling backups of your model metadata and restore from previous backups.
-            Backups include all *-munchie.json files with model metadata, tags, and settings, plus your collections.
+            Backups include all *-munchie.json files with model metadata, tags, and settings, the pictures they use, plus your collections.
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-6">
@@ -62,7 +66,7 @@ export function BackupTab({
               <div className="space-y-1">
                 <h3 className="font-medium">Create Backup</h3>
                 <p className="text-sm text-muted-foreground">
-                  Backup all model metadata files to a compressed archive
+                  Back up model metadata, pictures and collections to a compressed archive
                 </p>
               </div>
               <Button 
@@ -204,9 +208,13 @@ export function BackupTab({
             <div className="text-xs text-muted-foreground">
               <strong>Supported formats:</strong> .gz (compressed backup), .json (plain backup)
               <br />
-              <strong>Note:</strong> Restores model metadata files and collections. Actual 3MF/STL models are not included in backups.
+              <strong>Note:</strong> Restores model metadata files, pictures and collections. Actual 3MF/STL models are not included in backups. What a restore replaces is kept in <code>data/backups/</code>.
             </div>
           </div>
+
+          <Separator />
+
+          <ImageMigrationPanel onLibraryChanged={onLibraryChanged} />
         </CardContent>
       </Card>
     </div>

@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    # main is covered by release.yml
+    branches-ignore:
+      - main
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Build and test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build backend
+        run: npm run build:backend
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Test
+        run: npx vitest run
+
+      - name: Audit dependencies (report only)
+        run: npm audit --audit-level=high
+        continue-on-error: true

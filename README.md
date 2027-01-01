@@ -11,11 +11,12 @@ Organize, search, and preview your 3D printing models with an intuitive interfac
 - **G-code Analysis**: Upload .gcode or .gcode.3mf files to automatically extract print time, filament usage, and material colors with multi-material support
 - **Model Management**: Organize, categorize, and track print status
 - **Collections & Groups**: Gather related models into a named collection, and bundle near-identical variants inside it into expandable groups so a library of scaled copies stays readable
-- **Advanced Search & Filtering**: Search by name, tags, category, collection, print status, and license
+- **Advanced Search & Filtering**: Server-side filtering and pagination — search by name, tags, category, collection, print status, license, file type, and more without loading the full library
 - **Automatic Scanning**: Auto-generate metadata JSON files from 3MF files
 - **Duplicate Detection**: MD5 hash-based duplicate identification
-- **Bulk Editing**: Edit multiple models simultaneously
-- **Backup & Restore**: Protect your metadata with compressed backups and flexible restore options
+- **Bulk Editing**: Edit multiple models at once, with live progress, cancel, and a list of anything that failed to save so you can retry it
+- **Backup & Restore**: Protect your metadata, pictures and collections with compressed backups and flexible restore options
+- **Image Migration**: Move inline pictures into a `.munchie_media/` folder for faster loading, with a dry run first, verified writes, a saved copy of your metadata and one-click undo
 - **Configuration Management**: Export/import app settings
 - **AI Features**: Generative suggestions for tags, categories, and descriptions using Google Gemini
 - **Docker Support**: Easy deployment with Docker Compose
@@ -29,9 +30,17 @@ Organize, search, and preview your 3D printing models with an intuitive interfac
 5. **Manage**: Edit details, track print status, bulk edit multiple models
 6. **Collect**: Select models and create a collection, then open it and group variants together under one expandable row
 
+Files you add, change or remove in `models/` outside the app appear after a scan or a restart. To start quickly with large libraries, the server keeps a list of models in `data/index-cache.json`; it is safe to delete and is rebuilt on the next start.
+
 ### Collections and groups
 
-A **collection** is a named set of models that lives across the whole library: it appears in the sidebar's Collection filter, hides its members from the main grid, and carries its own category, tags, and cover image. Set a cover by uploading one in the collection's edit drawer; without one, the cover is a collage of the first few members' thumbnails.
+A **collection** is a named set of models that lives across the whole library: it appears in the sidebar's Collection filter, keeps its members out of the main grid ("Show Hidden" brings them back), and carries its own category, tags, and cover image. "Hide model from view" is separate: collections never change it. Set a cover by uploading one in the collection's edit drawer; without one, the cover is a collage of the first few members' thumbnails.
+
+**Before upgrading,** take a copy of your models folder. Pictures are now kept as files in `.munchie_media/`: new models, and any model you save a change to, are written that way, and earlier versions of the app cannot show those pictures (see [BACKUP-RESTORE.md](BACKUP-RESTORE.md)).
+
+**Upgrading from an earlier version.** Collections used to set the "hidden" flag on their members. Now a model is "in a collection" because `collections.json` lists it, and that alone keeps it out of the grid; the sidecar's `hidden` flag means only "hidden by hand", and no collection change ever writes to a sidecar. The two kinds of old flag look the same, so on the first start nothing is changed and nothing is un-hidden: members that carry `hidden: true` are only listed in `.munchie-hidden-upgrade.json` in your models folder (the upgrade runs once). Known ambiguity: a model that was both hidden by hand and in a collection, or that holds a leftover flag from the old behaviour, comes back to the grid only after you remove it from its collections *and* un-hide it yourself. Collection cover pictures are moved out of `collections.json` into `.munchie_media/`, with the original kept as `collections.json.pre-upgrade`; earlier versions of the app cannot show the moved pictures.
+
+**If `collections.json` is damaged**, the app shows an error and will not write over it. The previous versions are kept beside it (`collections.json.bak`, then `.bak.1` to `.bak.4`): copy one over the damaged file.
 
 A **group** lives inside a single collection and exists purely to reduce clutter — a bundle of variants shown as one expandable row. Groups have a name and description only, and a model can belong to at most one group per collection. Membership is driven by the collection: removing a model from the collection removes it from its group, and a group that loses its last member is kept so you can refill it.
 
@@ -92,7 +101,9 @@ docker-compose up -d
 ## API Endpoints
 
 **Main Endpoints:**
-- `GET /api/models` - Get all model metadata
+- `GET /api/models` - List all models, hidden models included (`?showHidden=false` leaves them out; `?ids=a&ids=b` returns only those). Entries are lightweight: no picture data or `userDefined`; use `GET /api/load-model?id=` for the full record. Changes made outside the app appear after Refresh, a scan or a restart.
+
+Metadata files need an `id` to be listed; files without one are reported above the grid.
 - `POST /api/save-model` - Save model changes
 - `POST /api/scan-models` - Scan models directory
 - `GET /api/validate-3mf` - Validate 3MF & STL file integrity
@@ -142,7 +153,7 @@ The following fields are preserved and will NOT be overwritten by a regeneration
 - `category` — user-assigned category name
 - `notes` — freeform notes and comments
 - `license` — user-specified license information
-- `hidden` — whether the model is hidden from normal listings
+- `hidden` — whether you hid the model from normal listings (collection membership is kept in `collections.json`, not here)
 - `source` — optional source/origin information entered by the user
 - `price` — user-defined price or cost value
 - `related_files` — array of file paths associated with the model for download

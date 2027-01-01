@@ -18,6 +18,15 @@ export function normalizeModelPath(url: string | undefined | null): string | nul
   return resolved;
 }
 
+/**
+ * A `/models/...` path as a request address. `#`, `?` and `%` are legal in file
+ * names but mean something else in a URL. Other addresses are returned as is.
+ */
+export function encodeModelUrl(url: string): string {
+  if (!url.startsWith('/models/')) return url;
+  return url.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F');
+}
+
 export function extractFileName(resolvedPath: string | null): string {
   if (!resolvedPath) return '';
   // Support both forward and backward slashes to be defensive
@@ -40,9 +49,9 @@ export function triggerDownload(url: string | undefined | null, e?: MouseEvent, 
   const fileName = typeof downloadName === 'string' && downloadName ? downloadName : extractFileName(resolved);
   // No debug logging here in normal operation — caller should pass a clean basename.
   const link = document.createElement('a');
-  // Guard against javascript: scheme to prevent XSS via href
-  if (/^javascript:/i.test(resolved)) return;
-  link.href = resolved;
+  // normalizeModelPath only returns addresses below /models/. encodeURI covers
+  // the path, `%` included, but not `#` or `?`. Spaces are put back as they were.
+  link.href = encodeURI(resolved).replace(/%20/g, ' ').replace(/#/g, '%23').replace(/\?/g, '%3F');
   link.download = fileName;
   document.body.appendChild(link);
   link.click();

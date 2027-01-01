@@ -21,6 +21,14 @@ if (typeof (globalThis as any).ResizeObserver !== 'function') {
 }
 
 import { vi } from 'vitest';
+import fs from 'fs';
+import os from 'os';
+import path from 'path';
+import { setServerModelDir } from './tests/server/helpers';
+
+// Until a test picks its own, the server gets an empty library: loading it
+// must not touch the developer's models folder.
+setServerModelDir(fs.mkdtempSync(path.join(os.tmpdir(), 'mmm-library-')));
 
 // Also stub it via vitest to ensure it's available in all scopes
 vi.stubGlobal('ResizeObserver', (globalThis as any).ResizeObserver);

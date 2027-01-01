@@ -26,7 +26,7 @@ import TagsInput from "./TagsInput";
 import { Download } from "lucide-react";
 import { toast } from 'sonner';
 import type { Collection } from "../types/collection";
-import { triggerDownload } from "../utils/downloadUtils";
+import { triggerDownload, encodeModelUrl } from "../utils/downloadUtils";
 import CollectionEditDrawer from "./CollectionEditDrawer";
 import { getValidCollectionCoverId } from "../utils/collectionCoverUtils";
 
@@ -43,7 +43,7 @@ interface ModelDetailsDrawerProps {
 }
 
 export function ModelDetailsDrawer({
-  model,
+  model: modelProp,
   isOpen,
   onClose,
   onModelUpdate,
@@ -88,6 +88,63 @@ export function ModelDetailsDrawer({
     existingPath: ''
   });
 
+  // Full model data (with images) loaded on demand from the server.
+  // When the drawer receives a lightweight listing entry (no parsedImages), we
+  // fetch the complete munchie.json via /api/load-model so the detail view has
+  // access to all image data, gcode info, etc.
+  const [fullModel, setFullModel] = useState<Model | null>(null);
+  const [isLoadingFullModel, setIsLoadingFullModel] = useState(false);
+  const [fullModelFailed, setFullModelFailed] = useState(false);
+  const [reloadAttempt, setReloadAttempt] = useState(0);
+
+  useEffect(() => {
+    setFullModelFailed(false);
+    if (!isOpen || !modelProp) {
+      setFullModel(null);
+      return;
+    }
+
+    // If the model already has parsedImages, it's a full model — no fetch needed
+    if (Array.isArray(modelProp.parsedImages)) {
+      setFullModel(null); // not needed, use model directly
+      return;
+    }
+
+    // Lightweight entry — fetch full data
+    let stale = false;
+    setIsLoadingFullModel(true);
+    (async () => {
+      try {
+        const resp = await fetch(`/api/load-model?id=${encodeURIComponent(modelProp.id)}`);
+        if (!resp.ok) throw new Error(`load-model answered ${resp.status}`);
+        const data = await resp.json();
+        // Carry over filePath/modelUrl from the lightweight entry since load-model
+        // may not always include them
+        if (!data.filePath && modelProp.filePath) data.filePath = modelProp.filePath;
+        if (!data.modelUrl && modelProp.modelUrl) data.modelUrl = modelProp.modelUrl;
+        if (!stale) setFullModel(data);
+      } catch (e) {
+        console.error('Failed to load full model data:', e);
+        if (!stale) setFullModelFailed(true);
+      } finally {
+        if (!stale) setIsLoadingFullModel(false);
+      }
+    })();
+    return () => { stale = true; setIsLoadingFullModel(false); };
+    // Re-run for a new object, not just a new id: after an update (G-code upload,
+    // re-analyze) the earlier full copy is out of date
+  }, [isOpen, modelProp, reloadAttempt]);
+
+  // The effective model used throughout the drawer — prefers the full model
+  // (with images) when available, otherwise falls back to the lightweight prop.
+  const model = fullModel && fullModel.id === modelProp?.id ? fullModel : modelProp;
+
+  // A list entry has no picture arrays, and an older full copy may miss newer
+  // pictures. Saving an edit made from either would delete pictures, so editing
+  // waits for the current full model.
+  const canEdit = Array.isArray(modelProp?.parsedImages)
+    || (!!fullModel && fullModel.id === modelProp?.id && !isLoadingFullModel && !fullModelFailed);
+
   useEffect(() => {
     if (!isOpen) return;
     // Load collections when the drawer opens so we can offer Add-to-Collection.
@@ -128,6 +185,17 @@ export function ModelDetailsDrawer({
       setSelectedImageIndexes([]);
     }
   }, [isOpen, defaultModelView]);
+
+  // A related file's model as the app shows it. The sidecar on disk names its
+  // pictures by file name and may not know its own paths.
+  const loadRelatedModel = async (sidecar: string): Promise<Model | null> => {
+    const resp = await fetch(`/api/load-model?filePath=${encodeURIComponent(sidecar)}`, { cache: 'no-store' });
+    if (!resp.ok) return null;
+    const data = await resp.json();
+    if (!data?.id) return data;
+    const full = await fetch(`/api/load-model?id=${encodeURIComponent(data.id)}`, { cache: 'no-store' });
+    return full.ok ? full.json() : data;
+  };
 
   // Helper to derive the munchie json path for a related file path
   const deriveMunchieCandidate = (raw: string) => {
@@ -173,7 +241,7 @@ export function ModelDetailsDrawer({
             map[idx] = false;
             return;
           }
-          const url = `/models/${candidate}`;
+          const url = encodeModelUrl(`/models/${candidate}`);
           // Try a HEAD first to minimize payload; fall back to GET if not allowed
           const resp = await fetch(url, { method: 'HEAD', cache: 'no-store' });
           map[idx] = resp.ok;
@@ -185,7 +253,7 @@ export function ModelDetailsDrawer({
               map[idx] = false;
               return;
             }
-            const resp2 = await fetch(`/models/${candidate}`, { method: 'GET', cache: 'no-store' });
+            const resp2 = await fetch(encodeModelUrl(`/models/${candidate}`), { method: 'GET', cache: 'no-store' });
             map[idx] = resp2.ok;
           } catch (e2) {
             map[idx] = false;
@@ -1094,8 +1162,8 @@ export function ModelDetailsDrawer({
       : {};
 
     const existingUserImages: any[] = Array.isArray(udObj.images) ? udObj.images.slice() : [];
-    // Push the new captured image as a simple data URL entry (legacy string form supported)
-    existingUserImages.push(dataUrl);
+    // Store as {id, data} so the server extracts it to .munchie_media/
+    existingUserImages.push({ id: `capture-${Date.now()}`, data: dataUrl });
     udObj.images = existingUserImages;
 
     // Build or extend imageOrder to include a descriptor for the new user image.
@@ -1126,6 +1194,10 @@ export function ModelDetailsDrawer({
 
   // Called by ModelViewer3D when user captures the current canvas as a PNG data URL.
   const handleCapturedImage = (dataUrl: string) => {
+    if (!isEditing && !canEdit) {
+      toast.error('The model details are not loaded yet, so the image was not added');
+      return;
+    }
     // If not editing yet, stash and start editing. Once editedModel is created,
     // a useEffect below will consume pendingCapturedImageRef and insert it.
     pendingCapturedImageRef.current = dataUrl;
@@ -1657,22 +1729,26 @@ export function ModelDetailsDrawer({
       // successful save so the UI can show any server-side normalizations.
       let refreshedModel: Model | undefined = undefined;
       try {
-        const allResp = await fetch('/api/models');
-        if (allResp.ok) {
-          const all = await allResp.json();
-          // Prefer matching by id, fallback to matching by filePath if provided
-          // Use case-insensitive comparison for filePath on case-insensitive file systems
-          const candidate = all.find((m: any) => {
-            if (editedForSave.id && m.id === editedForSave.id) return true;
-            if (editedForSave.filePath && m.filePath) {
-              const normalizedEditedPath = editedForSave.filePath.replace(/\\/g, '/').toLowerCase();
-              const normalizedModelPath = m.filePath.replace(/\\/g, '/').toLowerCase();
-              return normalizedEditedPath === normalizedModelPath;
-            }
-            return false;
-          });
-          if (candidate) refreshedModel = candidate as Model;
+        const lookup = async (params: URLSearchParams) => {
+          const resp = await fetch(`/api/models?${params.toString()}&pageSize=0`);
+          return resp.ok ? ((await resp.json()) as any[]) : [];
+        };
+        let all = editedForSave.id ? await lookup(new URLSearchParams({ ids: editedForSave.id })) : [];
+        if (all.length === 0 && editedForSave.filePath) {
+          all = await lookup(new URLSearchParams({ filePath: editedForSave.filePath }));
         }
+        // Prefer matching by id, fallback to matching by filePath if provided
+        // Use case-insensitive comparison for filePath on case-insensitive file systems
+        const candidate = all.find((m: any) => {
+          if (editedForSave.id && m.id === editedForSave.id) return true;
+          if (editedForSave.filePath && m.filePath) {
+            const normalizedEditedPath = editedForSave.filePath.replace(/\\/g, '/').toLowerCase();
+            const normalizedModelPath = m.filePath.replace(/\\/g, '/').toLowerCase();
+            return normalizedEditedPath === normalizedModelPath;
+          }
+          return false;
+        });
+        if (candidate) refreshedModel = candidate as Model;
       } catch (e) {
         console.warn('Failed to refresh model after save:', e);
       }
@@ -1925,19 +2001,23 @@ export function ModelDetailsDrawer({
       if (result && result.success) {
         // If the save returned a refreshedModel (e.g., user cleared userDefined.description),
         // prefer that authoritative model from the server so the UI falls back to top-level description.
+        // result.refreshedModel comes from /api/models (lightweight — no parsedImages).
+        // result.serverResponse.refreshedModel comes from /api/save-model (full model with images).
         const refreshed: Model | undefined = (result as any).refreshedModel;
-        if (refreshed) {
-          onModelUpdate(refreshed);
-        } else {
-          onModelUpdate(finalModel);
-        }
+        const serverRefreshed: Model | undefined = (result as any).serverResponse?.refreshedModel;
+        const authoritative = refreshed || finalModel;
+        onModelUpdate(authoritative);
+        // Update the drawer's fullModel with the FULL model (has parsedImages/image URLs) so
+        // images stay visible immediately after save without requiring the drawer to be closed.
+        // Fall back to finalModel (also has image URLs) if the server response is unavailable.
+        setFullModel(serverRefreshed || finalModel);
         setIsEditing(false);
         setEditedModel(null);
         setSelectedImageIndexes([]);
         setInlineCombined(null);
       } else {
         // Save failed (network/server error). Keep editedModel so user can retry.
-        // Optionally display error (saveModelToFile already logs).
+        toast.error((result as any)?.error || 'Failed to save model');
         return;
       }
       } finally {
@@ -2177,6 +2257,15 @@ export function ModelDetailsDrawer({
           event.preventDefault();
         }}
       >
+        {/* Loading overlay while fetching full model data */}
+        {isLoadingFullModel && fullModel?.id !== modelProp?.id && (
+          <div className="absolute inset-0 flex items-center justify-center bg-background/80 z-20">
+            <div className="flex flex-col items-center gap-2 text-muted-foreground">
+              <RefreshCw className="h-6 w-6 animate-spin" />
+              <span className="text-sm">Loading model details...</span>
+            </div>
+          </div>
+        )}
         {/* Sticky Header during editing */}
         <SheetHeader className={`space-y-4 pb-6 border-b border-border bg-background/95 backdrop-blur-sm ${isEditing ? 'sticky top-0 z-10 shadow-sm' : ''}`}> 
           <div className="flex items-start justify-between">
@@ -2209,7 +2298,7 @@ export function ModelDetailsDrawer({
                 </>
               ) : (
                 <>
-                  <Button onClick={startEditing} variant="outline" size="sm" className="gap-2">
+                  <Button onClick={startEditing} variant="outline" size="sm" className="gap-2" disabled={!canEdit}>
                     <Edit3 className="h-4 w-4" />
                     Edit
                   </Button>
@@ -2221,6 +2310,12 @@ export function ModelDetailsDrawer({
 
         <ScrollArea className="flex-1 min-h-0" viewportRef={detailsViewportRef}>
           <div className="p-4 space-y-8">
+          {fullModelFailed && (
+            <div role="alert" className="flex items-center justify-between gap-3 rounded-lg border border-destructive/50 p-3 text-sm text-destructive">
+              <span>Could not load the model details. Editing is off until they load.</span>
+              <Button onClick={() => setReloadAttempt(n => n + 1)} variant="outline" size="sm">Retry</Button>
+            </div>
+          )}
           {/* Model file path / URL (readonly, download) - moved above preview */}
           <div className="mb-4">
             <div className="flex flex-col sm:flex-row sm:items-center gap-2">
@@ -2962,15 +3057,13 @@ export function ModelDetailsDrawer({
                                   }
                                   if (candidate.startsWith('/models/')) candidate = candidate.replace(/^\/models\//, '');
 
-                                  const url = `/models/${candidate}`;
-                                  const resp = await fetch(url, { cache: 'no-store' });
-                                  if (!resp.ok) {
+                                  const parsed = await loadRelatedModel(candidate);
+                                  if (!parsed) {
                                     try { toast?.error && toast.error('Related munchie JSON not found'); } catch (e) {}
                                     return;
                                   }
-                                  const parsed = await resp.json();
                                   try {
-                                    if (typeof onModelUpdate === 'function') onModelUpdate(parsed as Model);
+                                    if (typeof onModelUpdate === 'function') onModelUpdate(parsed);
                                   } catch (e) {
                                     console.warn('onModelUpdate failed when loading related model', e);
                                   }
@@ -3161,14 +3254,12 @@ export function ModelDetailsDrawer({
                                   try { toast?.error && toast.error('This file type cannot be viewed'); } catch (e) {}
                                   return;
                                 }
-                                const url = `/models/${candidate}`;
-                                const resp = await fetch(url, { cache: 'no-store' });
-                                if (!resp.ok) {
+                                const parsed = await loadRelatedModel(candidate);
+                                if (!parsed) {
                                   try { toast?.error && toast.error('Related munchie JSON not found'); } catch (e) {}
                                   return;
                                 }
-                                const parsed = await resp.json();
-                                try { onModelUpdate(parsed as Model); } catch (e) { console.warn('onModelUpdate failed', e); }
+                                try { onModelUpdate(parsed); } catch (e) { console.warn('onModelUpdate failed', e); }
                                 // scroll the drawer content back to top so the newly-loaded model is visible
                                 try { detailsViewportRef.current?.scrollTo({ top: 0, behavior: 'smooth' }); } catch (e) { /* ignore */ }
                               } catch (err) {

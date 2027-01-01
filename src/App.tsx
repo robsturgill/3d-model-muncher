@@ -1,6 +1,7 @@
-import { useState, useEffect, useMemo, useRef } from "react";
+import { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import { FilterSidebar } from "./components/FilterSidebar";
 import { ModelGrid } from "./components/ModelGrid";
+import { ModelErrorsBanner } from "./components/ModelErrorsBanner";
 import { ModelDetailsDrawer } from "./components/ModelDetailsDrawer";
 import { BulkEditDrawer } from "./components/BulkEditDrawer";
 import { CollectionCoverCollage } from "./components/CollectionCoverCollage";
@@ -18,7 +19,9 @@ import { ConfigManager } from "./utils/configManager";
 // Import package.json to read the last published version (used as previous release)
 import * as pkg from '../package.json';
 import { applyFiltersToModels, FilterState } from "./utils/filterUtils";
-import { sortModels, sortCollections, SortKey } from "./utils/sortUtils";
+import { sortModels, sortCollections, collectionsOnPage, SortKey } from "./utils/sortUtils";
+import { buildModelsUrl, ModelPage, PAGE_SIZE } from "./utils/modelQuery";
+import { useJson } from "./utils/useJson";
 import { Menu, Palette, RefreshCw, Heart, FileCheck, Files, Box, Upload, List, ArrowLeft, Plus } from "lucide-react";
 import ModelUploadDialog from "./components/ModelUploadDialog";
 import { Button } from "./components/ui/button";
@@ -50,10 +53,19 @@ import { SettingsSidebar } from './components/settings/SettingsSidebar';
 // Initial type for view
 type ViewType = 'models' | 'settings' | 'demo' | 'collections' | 'collection-view';
 
+/** Typing in the search box should not send a request per keystroke. */
+function useDebouncedSearch(value: string, delayMs = 250) {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    if (!value) { setSettled(value); return; }
+    const timer = setTimeout(() => setSettled(value), delayMs);
+    return () => clearTimeout(timer);
+  }, [value, delayMs]);
+  return value ? settled : value;
+}
+
 function AppContent() {
   const [selectedModel, setSelectedModel] = useState<Model | null>(null);
-  const [models, setModels] = useState<Model[]>([]);
-  const [filteredModels, setFilteredModels] = useState<Model[]>([]);
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [isSidebarOpen, setIsSidebarOpen] = useState(true);
   const [currentView, setCurrentView] = useState<ViewType>('models');
@@ -72,8 +84,6 @@ function AppContent() {
     return categories;
   }, [categories, appConfig?.settings?.categorySortOrder]);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  // Loading state for initial models fetch (separate from manual refresh)
-  const [isModelsLoading, setIsModelsLoading] = useState(false);
   // Track last applied category from the sidebar to detect user-driven category changes
   const [lastCategoryFilter, setLastCategoryFilter] = useState<string>('all');
 
@@ -87,13 +97,15 @@ function AppContent() {
   // Bulk selection state
   const [isSelectionMode, setIsSelectionMode] = useState(false);
   const [selectedModelIds, setSelectedModelIds] = useState<string[]>([]);
-  // Anchor index for shift-click range selection within the current filteredModels ordering
+  // Anchor index for shift-click range selection within the models on screen
   const [selectionAnchorIndex, setSelectionAnchorIndex] = useState<number | null>(null);
   const [isBulkEditOpen, setIsBulkEditOpen] = useState(false);
   const [isDeleteDialogOpen, setIsDeleteDialogOpen] = useState(false);
   // Collections state
   const [collections, setCollections] = useState<Collection[]>([]);
   const [activeCollection, setActiveCollection] = useState<Collection | null>(null);
+  // Why the server could not read collections.json, if it could not
+  const [collectionsError, setCollectionsError] = useState<string | null>(null);
   // Track where to return when leaving a collection view
   const [collectionReturnView, setCollectionReturnView] = useState<ViewType>('models');
   // Track last applied filters so we can reapply when navigating back from a collection or after refresh
@@ -104,19 +116,12 @@ function AppContent() {
   const [sidebarResetKey, setSidebarResetKey] = useState(0);
   // Remember last selected sort from sidebar so collections list can respect it
   const [currentSortBy, setCurrentSortBy] = useState<SortKey>('none');
+  // Pagination state for the model grid
+  const [currentPage, setCurrentPage] = useState(1);
   const configWithSortedCategories = useMemo(() => {
     if (!appConfig) return appConfig;
     return { ...appConfig, categories: sortedCategories };
   }, [appConfig, sortedCategories]);
-
-  // When in a collection, this is the full set of models in that collection (used for sidebar tags/categories)
-  const collectionBaseModels = useMemo(() => {
-    if (activeCollection && Array.isArray(activeCollection.modelIds)) {
-      const idSet = new Set(activeCollection.modelIds);
-      return models.filter(m => idSet.has(m.id));
-    }
-    return models;
-  }, [models, activeCollection]);
 
   const applyCollectionScopedFilters = (
     modelsToFilter: Model[],
@@ -130,8 +135,79 @@ function AppContent() {
       scopedModels = scopedModels.filter((model) => allowedIds.has(model.id));
     }
 
-    return applyFiltersToModels(scopedModels, filters);
+    return applyFiltersToModels(scopedModels, filters, { keepCollectionMembers: currentView === 'collection-view' });
   };
+
+  // --- Model data ---
+  // The library grid gets one page at a time, filtered and sorted by the server.
+  // Only a collection view (its members) and Settings (everything, for the tag,
+  // category and integrity tools) load whole lists.
+  const showsCollectionsOnly = currentView !== 'collection-view'
+    && (lastFilters.fileType || '').toLowerCase() === 'collections';
+  const debouncedSearch = useDebouncedSearch(lastFilters.search);
+  const pageList = useJson<ModelPage<Model>>(
+    appConfig && currentView === 'models' && !showsCollectionsOnly
+      ? buildModelsUrl({ ...lastFilters, search: debouncedSearch }, currentPage, PAGE_SIZE)
+      : null
+  );
+  const memberList = useJson<Model[]>(
+    currentView === 'collection-view' && activeCollection
+      ? `/api/models?collectionId=${encodeURIComponent(activeCollection.id)}&pageSize=0`
+      : null,
+    { discardOnPause: true }
+  );
+  const allList = useJson<Model[]>(currentView === 'settings' ? '/api/models?pageSize=0' : null, { discardOnPause: true });
+  // Paused in Settings, so that leaving it picks up what was changed there
+  const libraryShown = !!appConfig && currentView !== 'settings';
+  const meta = useJson<{ tags?: string[] }>(libraryShown ? '/api/models/meta' : null);
+  const covers = useJson<{ models: Model[] }>(libraryShown ? '/api/collections/cover-models' : null);
+
+  const pageData = showsCollectionsOnly ? null : pageList.data;
+  const pageModels = pageData?.models ?? [];
+  const memberModels = (memberList.isCurrent && memberList.data) || [];
+  const coverModels = covers.data?.models ?? [];
+  const filteredMembers = useMemo(() => {
+    const filtered = applyFiltersToModels(memberModels, {
+      ...lastFilters,
+      search: lastFilters.search.trim(),
+      // Neither is offered by the sidebar in a collection view
+      fileType: lastFilters.fileType?.toLowerCase() === 'collections' ? 'all' : lastFilters.fileType,
+      collectionId: 'all',
+    }, { keepCollectionMembers: true });
+    return sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none') as Model[];
+  }, [memberList.data, memberList.isCurrent, lastFilters]);
+  const visibleModels = currentView === 'collection-view' ? filteredMembers : pageModels;
+
+  // Every model seen so far, so a selection can reach across pages
+  const knownModels = useRef(new Map<string, Model>());
+  const remember = (list?: Model[] | null) => list?.forEach(m => knownModels.current.set(m.id, m));
+  remember(pageList.data?.models);
+  remember(memberList.data);
+  remember(allList.data);
+
+  /** Apply a local change to every list a model may be showing in. */
+  const patchModels = (change: (model: Model) => Model) => {
+    knownModels.current.forEach((model, id) => knownModels.current.set(id, change(model)));
+    pageList.update(data => ({ ...data, models: data.models.map(change) }));
+    memberList.update(list => list.map(change));
+    allList.update(list => list.map(change));
+    covers.update(data => ({ ...data, models: data.models.map(change) }));
+  };
+
+  const reloadLibrary = useCallback(async () => {
+    const results = await Promise.all([
+      pageList.reload(), memberList.reload(), allList.reload(), meta.reload(), covers.reload(),
+    ]);
+    return results.every(Boolean);
+  }, []);
+
+  // Deletions and filter changes can leave the grid past the last page
+  useEffect(() => {
+    const data = pageList.data;
+    if (!data || !pageList.isCurrent) return;
+    const lastPage = Math.max(1, data.totalPages);
+    if (currentPage > lastPage) setCurrentPage(lastPage);
+  }, [pageList.data, pageList.isCurrent, currentPage]);
 
   // The filter state a fresh context starts from, per the user's configured defaults.
   // Switching between the library and a collection resets to this, so the sidebar
@@ -207,26 +283,14 @@ function AppContent() {
         setAppConfig(config);
         setCategories(config.categories);
 
-        // Load models from the backend API
-        setIsModelsLoading(true);
-        // Inform the user that model metadata is being loaded (initial load)
-        toast("Loading model metadata...", {
-          description: "Models are being loaded. This may take a minute for large libraries. Please wait."
-        });
-
-        const response = await fetch('/api/models');
-        if (!response.ok) {
-          throw new Error('Failed to fetch models');
-        }
-  const loadedModels = await response.json();
-        setModels(loadedModels);
-        // Apply configured default filters (from appConfig) when initializing filteredModels
+        // Apply configured default filters (from appConfig); the model page is
+        // requested as soon as these and the config are in place
         const defaultFilters = config.filters || { defaultCategory: 'all', defaultPrintStatus: 'all', defaultLicense: 'all' };
         const initialFilterState = {
           search: '',
-          category: defaultFilters.defaultCategory,
-          printStatus: defaultFilters.defaultPrintStatus,
-          license: defaultFilters.defaultLicense,
+          category: defaultFilters.defaultCategory || 'all',
+          printStatus: defaultFilters.defaultPrintStatus || 'all',
+          license: defaultFilters.defaultLicense || 'all',
           fileType: 'all',
           collectionId: 'all',
           tags: [] as string[],
@@ -234,29 +298,21 @@ function AppContent() {
           showMissingImages: false,
           sortBy: defaultFilters.defaultSortBy || 'none',
         };
-  
-  const visibleModels = applyCollectionScopedFilters(loadedModels, initialFilterState as FilterState & { collectionId?: string });
-  setFilteredModels(visibleModels);
-  // Remember the initial filters for later reapplication
-  setLastFilters(initialFilterState);
-  // Initialize sort state from config
-  setCurrentSortBy((initialFilterState.sortBy || 'none') as SortKey);
-  setIsModelsLoading(false);
+        setLastFilters(initialFilterState);
+        setCurrentSortBy((initialFilterState.sortBy || 'none') as SortKey);
         // Load collections list
         try {
           const colResp = await fetch('/api/collections');
-          if (colResp.ok) {
-            const data = await colResp.json();
-            if (data && data.success && Array.isArray(data.collections)) setCollections(data.collections);
-          }
+          const data = await colResp.json();
+          if (colResp.ok && data?.success && Array.isArray(data.collections)) setCollections(data.collections);
+          else setCollectionsError(data?.error || 'Failed to load collections');
         } catch (e) { /* ignore */ }
       } catch (error) {
-        console.error('Failed to load configuration or models:', error);
+        console.error('Failed to load configuration:', error);
         // Use default categories if config fails to load
         const defaultConfig = ConfigManager.getDefaultConfig();
         setAppConfig(defaultConfig);
         setCategories(defaultConfig.categories);
-        setIsModelsLoading(false);
       }
     }
 
@@ -331,28 +387,29 @@ function AppContent() {
   };
 
   const handleModelUpdate = (updatedModel: Model) => {
-    const updatedModels = models.map(model => 
-      model.id === updatedModel.id ? updatedModel : model
-    );
-    setModels(updatedModels);
-    setSelectedModel(updatedModel);
-    
-    // Update filtered models if they contain the updated model
-    const updatedFilteredModels = filteredModels.map(model =>
-      model.id === updatedModel.id ? updatedModel : model
-    );
-    setFilteredModels(updatedFilteredModels);
+    // When updating the lightweight listing array with a full model from the
+    // detail view, ensure thumbnail URL is available for the grid view.
+    const withThumbnail = { ...updatedModel };
+    if (!withThumbnail.thumbnailUrl && withThumbnail.id) {
+      const hasImages = (Array.isArray(withThumbnail.parsedImages) && withThumbnail.parsedImages.length > 0) ||
+        (withThumbnail.userDefined?.images && withThumbnail.userDefined.images.length > 0);
+      if (hasImages) {
+        withThumbnail.thumbnailUrl = `/api/model-thumbnail/${encodeURIComponent(withThumbnail.id)}`;
+        withThumbnail.hasImages = true;
+      }
+    }
+
+    patchModels(model => (model.id === withThumbnail.id ? { ...withThumbnail, inCollection: model.inCollection } : model));
+    setSelectedModel(withThumbnail);
+
+    // Refresh server tags in case tags were added/removed
+    void meta.reload();
   };
 
   const handleBulkModelsUpdate = (updatedModels: Model[]) => {
-    setModels(updatedModels);
-    
-    // Update filtered models to reflect changes
-    const updatedFilteredModels = filteredModels.map(filteredModel => {
-      const updatedModel = updatedModels.find(model => model.id === filteredModel.id);
-      return updatedModel || filteredModel;
-    });
-    setFilteredModels(updatedFilteredModels);
+    remember(updatedModels);
+    allList.update(() => updatedModels);
+    void meta.reload();
   };
 
   // Bulk selection handlers
@@ -366,13 +423,13 @@ function AppContent() {
   };
 
   const handleModelSelection = (modelId: string, opts?: { shiftKey?: boolean; index?: number }) => {
-    const currentIndex = typeof opts?.index === 'number' ? opts!.index as number : filteredModels.findIndex(m => m.id === modelId);
+    const currentIndex = typeof opts?.index === 'number' ? opts!.index as number : visibleModels.findIndex(m => m.id === modelId);
 
     if (opts?.shiftKey && selectionAnchorIndex !== null && currentIndex !== -1) {
       // Select range between anchor and current index (inclusive)
       const start = Math.min(selectionAnchorIndex, currentIndex);
       const end = Math.max(selectionAnchorIndex, currentIndex);
-      const rangeIds = filteredModels.slice(start, end + 1).map(m => m.id);
+      const rangeIds = visibleModels.slice(start, end + 1).map(m => m.id);
       setSelectedModelIds(prev => {
         const set = new Set(prev);
         // If entire range already selected, then unselect the range; otherwise add it.
@@ -396,13 +453,38 @@ function AppContent() {
     if (currentIndex !== -1) setSelectionAnchorIndex(currentIndex);
   };
 
+  // "Select all" covers what is on screen; other pages are only added by asking for them
   const selectAllModels = () => {
-    const allVisibleIds = filteredModels.map(model => model.id);
-    setSelectedModelIds(allVisibleIds);
+    setSelectedModelIds(prev => Array.from(new Set([...prev, ...visibleModels.map(model => model.id)])));
     setSelectionAnchorIndex(0);
   };
 
+  // A late answer must not select anything once the context has changed
+  const selectionRequest = useRef(0);
+  useEffect(() => { selectionRequest.current++; }, [lastFilters, isSelectionMode, currentView]);
+
+  const fetchWholeList = async (url: string): Promise<Model[]> => {
+    const response = await fetch(url);
+    if (!response.ok) throw new Error('Failed to fetch models');
+    const list = await response.json() as Model[];
+    remember(list);
+    return list;
+  };
+
+  const selectAllMatchingModels = async () => {
+    const request = ++selectionRequest.current;
+    try {
+      const matching = await fetchWholeList(buildModelsUrl(lastFilters, 1, 0));
+      if (request !== selectionRequest.current) return;
+      setSelectedModelIds(matching.map(model => model.id));
+    } catch (error) {
+      console.error('Failed to select all models:', error);
+      toast("Could not select all models", { description: "Please try again" });
+    }
+  };
+
   const deselectAllModels = () => {
+    selectionRequest.current++;
     setSelectedModelIds([]);
     setSelectionAnchorIndex(null);
   };
@@ -414,15 +496,28 @@ function AppContent() {
   };
 
   const getSelectedModels = (): Model[] => {
-    return models.filter(model => selectedModelIds.includes(model.id));
+    return selectedModelIds
+      .map(id => knownModels.current.get(id))
+      .filter(Boolean) as Model[];
   };
 
-  const handleBulkEdit = () => {
+  const handleBulkEdit = async () => {
     if (selectedModelIds.length === 0) {
       toast("No models selected", {
         description: "Please select models first before bulk editing"
       });
       return;
+    }
+    // Bulk edit saves what it is given, so selections from other pages are re-read first
+    const onScreen = new Set(visibleModels.map(model => model.id));
+    if (selectedModelIds.some(id => !onScreen.has(id))) {
+      try {
+        await fetchWholeList('/api/models?pageSize=0');
+      } catch (error) {
+        console.error('Failed to load the selected models:', error);
+        toast("Could not load the selected models", { description: "Please try again" });
+        return;
+      }
     }
     setIsBulkEditOpen(true);
   };
@@ -487,26 +582,19 @@ function AppContent() {
       console.log('Delete result:', deleteResult);
 
       if (deleteResult.success) {
-        // Only remove models that were actually deleted successfully
-        // Get the model IDs that had successful deletions
-        const successfullyDeletedIds = selectedModelIds.filter(modelId => {
-          const model = models.find(m => m.id === modelId);
-          if (!model) return false;
-
-          // Consider the model deleted if any of the requested file types for this bulk
-          // deletion were actually removed for the model (e.g. 'json', '3mf', 'stl').
-          const modelDeleted = deleteResult.deleted?.some((item: any) => 
+        // Only remove models that were actually deleted successfully: any of
+        // the requested file types for this bulk deletion was removed
+        const successfullyDeletedIds = selectedModelIds.filter(modelId =>
+          deleteResult.deleted?.some((item: any) =>
             item.modelId === modelId && fileTypes.includes(item.type)
-          );
+          )
+        );
 
-          return modelDeleted;
-        });
-
-        const updatedModels = models.filter(model => !successfullyDeletedIds.includes(model.id));
-        setModels(updatedModels);
-        
-        const updatedFilteredModels = filteredModels.filter(model => !successfullyDeletedIds.includes(model.id));
-        setFilteredModels(updatedFilteredModels);
+        const deleted = new Set(successfullyDeletedIds);
+        const remaining = (list: Model[]) => list.filter(model => !deleted.has(model.id));
+        deleted.forEach(id => knownModels.current.delete(id));
+        pageList.update(data => ({ ...data, models: remaining(data.models), total: data.total - (data.models.length - remaining(data.models).length) }));
+        memberList.update(remaining);
         
         // Clear selections
         setSelectedModelIds([]);
@@ -532,9 +620,10 @@ function AppContent() {
             description: "Check console for details"
           });
         }
-        // After processing deletion results, refresh model metadata to ensure UI shows latest state
+        // The server also pruned the deleted ids from collections, so reload
+        // those along with the models
         try {
-          await handleRefreshModels();
+          await refreshCollections();
         } catch (err) {
           console.error('Failed to refresh models after deletion:', err);
         }
@@ -549,59 +638,8 @@ function AppContent() {
     }
   };
 
-  const handleBulkUpdateModels = (updatedModelsData: Partial<Model> & { bulkTagChanges?: { add: string[]; remove: string[] } }) => {
-    const updatedModels = models.map(model => {
-      if (selectedModelIds.includes(model.id)) {
-        let updatedModel = { ...model };
-
-        // Handle regular field updates
-        Object.keys(updatedModelsData).forEach(key => {
-          if (key !== 'bulkTagChanges' && updatedModelsData[key as keyof Model] !== undefined) {
-            (updatedModel as any)[key] = updatedModelsData[key as keyof Model];
-          }
-        });
-
-        // Handle special tag operations
-        if (updatedModelsData.bulkTagChanges) {
-          const { add, remove } = updatedModelsData.bulkTagChanges;
-          
-          // Start with current tags, ensure it's an array
-          let newTags = [...(updatedModel.tags || [])];
-          
-          // Remove specified tags
-          if (remove && remove.length > 0) {
-            newTags = newTags.filter(tag => !remove.includes(tag));
-          }
-          
-          // Add new tags (avoiding duplicates)
-          if (add && add.length > 0) {
-            add.forEach(tag => {
-              if (!newTags.includes(tag)) {
-                newTags.push(tag);
-              }
-            });
-          }
-          
-          updatedModel.tags = newTags;
-        }
-
-        return updatedModel;
-      }
-      return model;
-    });
-
-    setModels(updatedModels);
-    
-    // Update filtered models
-    const updatedFilteredModels = filteredModels.map(model => {
-      if (selectedModelIds.includes(model.id)) {
-        const updatedModel = updatedModels.find(m => m.id === model.id);
-        return updatedModel || model;
-      }
-      return model;
-    });
-    setFilteredModels(updatedFilteredModels);
-
+  // Every selected model has been saved (handleBulkSavedModels has merged them)
+  const handleBulkUpdateModels = (updatedModelsData: Partial<Model> & { bulkTagChanges?: { add: string[]; remove: string[] } }, count: number) => {
     // Clear selections and exit selection mode
     setSelectedModelIds([]);
     setIsSelectionMode(false);
@@ -623,22 +661,25 @@ function AppContent() {
 
     const changeText = changes.length > 0 ? ` (${changes.join(', ')})` : '';
 
-    toast(`Updated ${selectedModelIds.length} models`, {
+    toast(`Updated ${count} models`, {
       description: `Bulk changes have been applied successfully${changeText}`
     });
   };
 
   // Merge exact updated models returned from BulkEditDrawer to avoid a full re-fetch.
-  const handleBulkSavedModels = (updatedModels: Model[]) => {
+  const handleBulkSavedModels = (updatedModels: Model[], options?: { keepSelection?: boolean }) => {
     if (!updatedModels || updatedModels.length === 0) return;
 
     const updatedMap = new Map(updatedModels.map(m => [m.id, m]));
 
-    const mergedModels = models.map(m => updatedMap.has(m.id) ? { ...m, ...(updatedMap.get(m.id) as Model) } : m);
-    setModels(mergedModels);
+    patchModels(m => updatedMap.has(m.id) ? { ...m, ...(updatedMap.get(m.id) as Model) } : m);
+    void meta.reload();
+    // The server filters the grid, so ask again: an edit can take models out of the filter.
+    // (A collection view filters its members here and needs no request.)
+    void pageList.reload();
 
-    const mergedFiltered = filteredModels.map(m => updatedMap.has(m.id) ? { ...m, ...(updatedMap.get(m.id) as Model) } : m);
-    setFilteredModels(mergedFiltered);
+    // A bulk save that is partly done leaves the selection for a retry
+    if (options?.keepSelection) return;
 
     // Clear selection mode and bulk edit drawer
     setSelectedModelIds([]);
@@ -662,7 +703,6 @@ function AppContent() {
     // Capture sort selection up front so collections views can react even if we early-return
     const incomingSort = (filters.sortBy || 'none') as SortKey;
     setCurrentSortBy(incomingSort);
-    // Track the current selected file type (all | 3mf | stl | collections)
     const incomingFileType = (filters.fileType || 'all').toLowerCase();
     // If the user is viewing Settings and selects a category in the sidebar,
     // automatically switch to the Models view with that category applied.
@@ -674,56 +714,24 @@ function AppContent() {
       setCurrentView('models');
     }
 
-    // Determine base set: in collection view, filter within the collection's full set (not the current filtered subset)
-    const baseModels = (currentView === 'collection-view' && activeCollection)
-      ? collectionBaseModels
-      : models;
-
-    // Special case: collections-only filter is relevant only in main models view
-    if (currentView !== 'collection-view') {
-      if (incomingFileType === 'collections') {
-        // Persist last filters even when we early-return
-        setLastFilters({ ...filters });
-        setFilteredModels([]);
-        setLastCategoryFilter(incomingCategory);
-        if (isSelectionMode) setSelectedModelIds([]);
-        return;
-      }
-    }
-
-    // Use centralized filter utility - convert filters to FilterState (excluding sortBy)
-    const filterState: FilterState = {
-      search: filters.search,
-      category: filters.category,
-      printStatus: filters.printStatus,
-      license: filters.license,
-      fileType: filters.fileType,
-      collectionId: filters.collectionId,
-      tags: filters.tags,
-      showHidden: filters.showHidden,
-      showMissingImages: filters.showMissingImages,
-    };
-    
-    const filtered = applyCollectionScopedFilters(baseModels, filterState);
-
-    // Apply sorting via utility
-    const sortKey = (filters.sortBy || 'none') as SortKey;
-    const sorted = sortModels(filtered as any[], sortKey);
-    setFilteredModels(sorted);
-    
-    // Persist last applied filters for re-use on navigation and refresh
+    // The grid follows these: they are the query for the server, or the filter
+    // over a collection's members
     setLastFilters({ ...filters });
+    setCurrentPage(1);
     // Reset anchor when the visible list changes order/content
     setSelectionAnchorIndex(null);
     // Update last seen category for future comparisons
     setLastCategoryFilter(incomingCategory);
-    
-    // Clear selections if filtered models change
+
+    // Drop selections the new filters exclude
     if (isSelectionMode) {
-      const validSelections = selectedModelIds.filter(id => 
-        filtered.some(model => model.id === id)
-      );
-      setSelectedModelIds(validSelections);
+      const collectionsOnly = currentView !== 'collection-view' && incomingFileType === 'collections';
+      const kept = collectionsOnly ? [] : applyCollectionScopedFilters(getSelectedModels(), {
+        ...filters,
+        search: filters.search.trim(),
+        fileType: incomingFileType === 'collections' ? 'all' : filters.fileType,
+      });
+      setSelectedModelIds(kept.map(model => model.id));
     }
   };
 
@@ -735,48 +743,30 @@ function AppContent() {
       });
 
       // Only fetch existing models without triggering generation
-      const response = await fetch('/api/models');
-      if (!response.ok) {
-        throw new Error('Failed to fetch models');
-      }
-  const updatedModels = await response.json() as Model[];
-
-      setModels(updatedModels);
-      // Reapply the last used filters based on the current view
-      if (currentView === 'collection-view' && activeCollection) {
-        const setIds = new Set(activeCollection.modelIds || []);
-        let base = updatedModels.filter(m => setIds.has(m.id));
-        // In collection view, ignore the 'collections' fileType filter and the
-        // collection filter itself - neither is offered by the sidebar here.
-        const filtersForCollection = {
-          ...lastFilters,
-          fileType: lastFilters.fileType?.toLowerCase() === 'collections' ? 'all' : lastFilters.fileType,
-          collectionId: 'all',
-        } as any as FilterState;
-        const filtered = applyCollectionScopedFilters(base, filtersForCollection as FilterState & { collectionId?: string });
-        const sorted = sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none');
-        setFilteredModels(sorted);
+      if (await reloadLibrary()) {
+        toast("Models reloaded successfully", {
+          description: "Loaded from existing files"
+        });
       } else {
-        if ((lastFilters.fileType || '').toLowerCase() === 'collections') {
-          setFilteredModels([]);
-        } else {
-          const filtered = applyCollectionScopedFilters(updatedModels, lastFilters as FilterState & { collectionId?: string });
-          const sorted = sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none');
-          setFilteredModels(sorted);
-        }
+        toast("Failed to reload models", {
+          description: "Please try again later"
+        });
       }
-
-      toast("Models reloaded successfully", {
-        description: `Loaded ${updatedModels.length} models from existing files`
-      });
-    } catch (error) {
-      console.error('Failed to refresh models:', error);
-      toast("Failed to reload models", {
-        description: "Please try again later"
-      });
     } finally {
       setIsRefreshing(false);
     }
+  };
+
+  // "Refresh" in the menu: have the server look at the disk first, so changes
+  // made outside the app show up
+  const refreshFromDisk = async () => {
+    setIsRefreshing(true);
+    try {
+      await fetch('/api/rebuild-index', { method: 'POST' });
+    } catch (error) {
+      console.warn('Failed to re-read the library:', error);
+    }
+    await handleRefreshModels();
   };
 
   const handleCategoriesUpdate = (updatedCategories: Category[]) => {
@@ -872,81 +862,42 @@ function AppContent() {
     setIsDrawerOpen(false);
     setIsSelectionMode(false);
   };
-  const openCollection = (col: Collection) => {
+  // Put the sidebar and the grid back on the configured defaults, on page 1
+  const resetFilters = (overrides: Partial<ReturnType<typeof buildDefaultFilters>> = {}) => {
+    const next = { ...buildDefaultFilters(), ...overrides };
+    setLastFilters(next);
+    setCurrentSortBy((next.sortBy || 'none') as SortKey);
+    setCurrentPage(1);
+    setSidebarResetKey(k => k + 1);
+    setSelectedModelIds([]);
+    setSelectionAnchorIndex(null);
+    setIsSelectionMode(false);
+  };
+  const openCollection = (col: Collection, returnView: ViewType = 'collections') => {
     setActiveCollection(col);
     setCurrentView('collection-view');
     setIsDrawerOpen(false);
-    // When opened from the Collections list, return back there
-    setCollectionReturnView('collections');
-    // Initialize filtered models to the collection contents (no filters active)
-    try {
-      const setIds = new Set(col.modelIds || []);
-      const base = models.filter(m => setIds.has(m.id));
-      // In collection view, show all models in the collection including hidden
-      setFilteredModels(base);
-    } catch { /* ignore */ }
-    // Reset the sidebar controls to defaults for the new context. lastFilters has
-    // to be reset alongside them, or the sidebar shows cleared controls while the
-    // next refresh silently reapplies the library's filters to the collection.
-    // showHidden matches what the sidebar forces in collection view.
-    setLastFilters({ ...buildDefaultFilters(), showHidden: true });
-    setSidebarResetKey(k => k + 1);
+    setCollectionReturnView(returnView);
+    // Every member is shown: configured default filters do not apply here, and
+    // models hidden by hand are included
+    resetFilters({ showHidden: true, category: 'all', printStatus: 'all', license: 'all' });
   };
   const refreshCollections = async () => {
     try {
       const r = await fetch('/api/collections');
-      let resolvedActiveCollection = activeCollection;
-      if (r.ok) {
-        const data = await r.json();
-        if (data && data.success && Array.isArray(data.collections)) {
-          setCollections(data.collections);
-          // Keep activeCollection in sync with latest modelIds
-          if (activeCollection) {
-            const updatedActive = data.collections.find((c: any) => c.id === activeCollection.id);
-            if (updatedActive) {
-              resolvedActiveCollection = updatedActive;
-              setActiveCollection(updatedActive);
-            }
-          }
-        }
+      const data = await r.json();
+      if (r.ok && data?.success && Array.isArray(data.collections)) {
+        setCollectionsError(null);
+        setCollections(data.collections);
+        // Keep activeCollection in sync with latest modelIds
+        setActiveCollection(active => active
+          ? data.collections.find((c: any) => c.id === active.id) ?? active
+          : active);
+      } else {
+        setCollectionsError(data?.error || 'Failed to load collections');
       }
-      // Also refresh models so any hidden flags updated by collection creation are reflected in UI
-      try {
-        const resp = await fetch('/api/models');
-        if (resp.ok) {
-          const updatedModels = await resp.json() as Model[];
-          setModels(updatedModels);
-          // Reapply filters based on current view
-          if (currentView === 'collection-view' && resolvedActiveCollection) {
-            const setIds = new Set(resolvedActiveCollection.modelIds || []);
-            let base = updatedModels.filter(m => setIds.has(m.id));
-            const filtersForCollection = {
-              ...lastFilters,
-              fileType: lastFilters.fileType?.toLowerCase() === 'collections' ? 'all' : lastFilters.fileType,
-              // The sidebar hides the collection filter in this view, so scoping by it
-              // here would intersect the open collection with an unrelated one.
-              collectionId: 'all',
-              // In collection view, default to including hidden unless explicitly toggled by user later
-              showHidden: true,
-            } as any as FilterState;
-            const filtered = applyCollectionScopedFilters(base, filtersForCollection as FilterState & { collectionId?: string });
-            const sorted = sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none');
-            setFilteredModels(sorted);
-          } else {
-            if ((lastFilters.fileType || '').toLowerCase() === 'collections') {
-              setFilteredModels([]);
-            } else {
-              const filtered = applyCollectionScopedFilters(updatedModels, lastFilters as FilterState & { collectionId?: string });
-              const sorted = sortModels(filtered as any[], (lastFilters.sortBy as SortKey) || 'none');
-              setFilteredModels(sorted);
-            }
-          }
-        }
-      } catch (e) {
-        console.error('Failed to refresh models:', e);
-        return false;
-      }
-      return true;
+      // Also reload the models: who is a member decides what the grid shows
+      return await reloadLibrary();
     } catch (e) {
       // Reported rather than swallowed: callers such as the upload dialog need to
       // tell the user when the grid they are looking at is stale.
@@ -963,21 +914,17 @@ function AppContent() {
     if (!selectedId || selectedId === 'all') return;
     if (collections.some(collection => collection.id === selectedId)) return;
 
-    const nextFilters = { ...lastFilters, collectionId: 'all' };
-    setLastFilters(nextFilters);
+    setLastFilters({ ...lastFilters, collectionId: 'all' });
+    setCurrentPage(1);
     setSidebarResetKey(k => k + 1);
-    if (currentView !== 'collection-view' && (nextFilters.fileType || '').toLowerCase() !== 'collections') {
-      const filtered = applyCollectionScopedFilters(models, nextFilters as FilterState & { collectionId?: string });
-      setFilteredModels(sortModels(filtered as any[], (nextFilters.sortBy as SortKey) || 'none'));
-    }
-  }, [collections, lastFilters, models, currentView]);
+  }, [collections, lastFilters]);
 
   // Listen for collection-updated events from ModelDetailsDrawer (add/remove)
   useEffect(() => {
     const handler = () => { refreshCollections(); };
     window.addEventListener('collection-updated', handler);
     return () => window.removeEventListener('collection-updated', handler);
-  }, [activeCollection, lastFilters, currentView]);
+  }, []);
 
   const handleDonationClick = () => {
     setIsDonationDialogOpen(true);
@@ -994,12 +941,7 @@ function AppContent() {
     }
   };
 
-  // Build a global, deduped, sorted tags list from all models
-  const globalTags = useMemo(() => {
-    const set = new Set<string>();
-    (models || []).forEach(m => (m.tags || []).forEach(t => { if (t) set.add(t); }));
-    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
-  }, [models]);
+  const globalTags = meta.data?.tags ?? [];
 
   // Derive the collections that should be visible in the main grid based on current filters
   const collectionsForDisplay = useMemo(() => {
@@ -1117,9 +1059,8 @@ function AppContent() {
             categories={sortedCategories}
             collections={collections}
             showCollectionFilter={currentView !== 'collection-view'}
-            models={(currentView === 'collection-view' && activeCollection)
-              ? collectionBaseModels
-              : models}
+            models={currentView === 'collection-view' ? memberModels : pageModels}
+            availableTags={currentView === 'collection-view' ? undefined : globalTags}
             initialFilters={{
               search: lastFilters.search ?? '',
               category: lastFilters.category || appConfig?.filters?.defaultCategory || 'all',
@@ -1205,7 +1146,7 @@ function AppContent() {
                     <Upload className="h-4 w-4 mr-2" /> Upload Files
                   </DropdownMenuItem>
                   <Separator className="mt-2 mb-2" />
-                  <DropdownMenuItem onClick={() => { handleRefreshModels(); }} disabled={isRefreshing}>
+                  <DropdownMenuItem onClick={() => { void refreshFromDisk(); }} disabled={isRefreshing}>
                     <RefreshCw className={`h-4 w-4 mr-2 ${isRefreshing ? 'animate-spin' : ''}`} /> Refresh
                   </DropdownMenuItem>
                   <DropdownMenuItem onClick={openCollectionsList}>
@@ -1248,38 +1189,35 @@ function AppContent() {
 
         {/* Main Content Area */}
         <div className="flex-1 min-h-0">
-          {/* Loading banner shown during initial models load */}
-          {isModelsLoading && (
-            <div className="flex items-center gap-3 px-4 py-2 bg-yellow-50 border-b border-yellow-200 text-yellow-800">
-              <RefreshCw className="h-4 w-4 animate-spin" />
-              <div className="text-sm">
-                Loading models — this may take a minute for large libraries. Please wait...
-              </div>
+          {currentView === 'models' && pageList.failed && (
+            <div className="px-4 py-2 bg-yellow-50 border-b border-yellow-200 text-yellow-800 text-sm">
+              Could not load models. Use Refresh in the Actions menu to try again.
+            </div>
+          )}
+          {currentView === 'models' && <ModelErrorsBanner models={pageList.data} />}
+          {collectionsError && (
+            <div role="alert" data-testid="collections-error" className="mx-4 mt-4 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-sm">
+              {collectionsError}
             </div>
           )}
           {currentView === 'models' ? (
-            <ModelGrid 
-              models={filteredModels} 
-              collectionModels={models}
-              collections={sortCollections(collectionsForDisplay, currentSortBy)}
+            <ModelGrid
+              models={pageModels}
+              collectionModels={coverModels}
+              collections={collectionsOnPage(
+                sortCollections(collectionsForDisplay, currentSortBy),
+                showsCollectionsOnly ? { models: [], page: 1, totalPages: 1 } : pageData,
+                currentSortBy
+              )}
+              totalCount={pageData?.total ?? 0}
+              isLoading={pageList.loading && !pageData}
+              onSelectAllMatching={selectAllMatchingModels}
               sortBy={currentSortBy}
               onModelClick={handleModelClick}
               onOpenCollection={(id) => {
                 const col = collections.find(c => c.id === id);
-                if (col) {
-                  // When opened from the main grid, return to models on back
-                  setCollectionReturnView('models');
-                  setActiveCollection(col);
-                  setCurrentView('collection-view');
-                  // Initialize filtered models to the collection contents (no filters active)
-                  try {
-                    const setIds = new Set(col.modelIds || []);
-                    const base = models.filter(m => setIds.has(m.id));
-                    // In collection view, include hidden models that belong to the collection
-                    setFilteredModels(base);
-                  } catch { /* ignore */ }
-                  setSidebarResetKey(k => k + 1);
-                }
+                // When opened from the main grid, return to models on back
+                if (col) openCollection(col, 'models');
               }}
               onCollectionChanged={refreshCollections}
               isSelectionMode={isSelectionMode}
@@ -1291,7 +1229,17 @@ function AppContent() {
               onBulkEdit={handleBulkEdit}
               onBulkDelete={handleBulkDeleteClick}
               config={configWithSortedCategories}
+              currentPage={currentPage}
+              pageSize={PAGE_SIZE}
+              onPageChange={(page) => {
+                setCurrentPage(page);
+                setSelectionAnchorIndex(null);
+              }}
             />
+          ) : currentView === 'settings' && !allList.data ? (
+            <div className="p-6 text-sm text-muted-foreground">
+              {allList.failed ? 'Could not load the library.' : 'Loading the library…'}
+            </div>
           ) : currentView === 'settings' ? (
             <SettingsPage 
               onBack={handleBackToModels} 
@@ -1299,7 +1247,7 @@ function AppContent() {
               onCategoriesUpdate={handleCategoriesUpdate}
               config={appConfig}
               onConfigUpdate={handleConfigUpdate}
-              models={models}
+              models={allList.data!}
               onModelsUpdate={handleBulkModelsUpdate}
               onModelClick={handleModelClick}
               onDonationClick={handleDonationClick}
@@ -1342,7 +1290,7 @@ function AppContent() {
                         <div className="flex items-center gap-3">
                           <CollectionCoverCollage
                             collection={c}
-                            models={models}
+                            models={coverModels}
                             className="relative w-16 h-12 rounded overflow-hidden flex-shrink-0"
                           />
                           <div className="min-w-0 flex-1">
@@ -1357,31 +1305,20 @@ function AppContent() {
                 )}
               </div>
             </div>
+          ) : currentView === 'collection-view' && activeCollection && !memberList.isCurrent ? (
+            <div className="p-6 text-sm text-muted-foreground">
+              {memberList.failed ? 'Could not load this collection.' : 'Loading collection…'}
+            </div>
           ) : currentView === 'collection-view' && activeCollection ? (
             <CollectionGrid
               name={activeCollection.name}
               modelIds={activeCollection.modelIds}
-              models={filteredModels}
+              models={filteredMembers}
               onBack={() => {
-                if (collectionReturnView === 'models') {
-                  // Return to main grid on the same defaults the sidebar resets to,
-                  // rather than carrying the collection view's filters back out.
-                  setCurrentView('models');
-                  const defaults = buildDefaultFilters();
-                  setLastFilters(defaults);
-                  const filtered = applyCollectionScopedFilters(models, defaults as FilterState & { collectionId?: string });
-                  const sorted = sortModels(filtered as any[], (defaults.sortBy as SortKey) || 'none');
-                  setFilteredModels(sorted);
-                  setSidebarResetKey(k => k + 1);
-                  setSelectedModelIds([]);
-                  setSelectionAnchorIndex(null);
-                  setIsSelectionMode(false);
-                  setActiveCollection(null);
-                } else {
-                  // Return to the collections list view
-                  setCurrentView('collections');
-                  setActiveCollection(null);
-                }
+                setCurrentView(collectionReturnView === 'models' ? 'models' : 'collections');
+                setActiveCollection(null);
+                // Don't carry the collection view's filters back out
+                resetFilters();
               }}
               onModelClick={handleModelClick}
               config={appConfig}
@@ -1442,7 +1379,7 @@ function AppContent() {
 
       {/* Release Notes Dialog - shown after initialization while models load */}
       <AlertDialog open={isReleaseNotesOpen} onOpenChange={(open) => { if (!open) closeReleaseNotes(dontShowReleaseNotes); }}>
-        <AlertDialogContent>
+        <AlertDialogContent className="max-h-[90vh] overflow-y-auto">
           <AlertDialogHeader>
             <AlertDialogTitle>What's new in this version</AlertDialogTitle>
             <AlertDialogDescription>
@@ -1450,13 +1387,21 @@ function AppContent() {
             </AlertDialogDescription>
 
             <div className="mt-2 text-sm">
-              <h3 className="text-lg font-semibold mb-2">v0.18.x — Release updates</h3>
+              <h3 className="text-lg font-semibold mb-2">Before you save anything: pictures are stored differently</h3>
+              <p className="mb-4">
+                Saving a model now moves its pictures out of <code>munchie.json</code> into a <code>.munchie_media</code> folder
+                in your models directory. Earlier versions of the app cannot show pictures moved this way. Back up first,
+                and include that folder if you copy your library yourself. Settings → Backup can convert the whole library
+                and undo that conversion.
+              </p>
+
+              <h3 className="text-lg font-semibold mb-2">v1.0 — Release updates</h3>
               <ul className="list-disc pl-5 list-outside space-y-1.5">
-                <li><strong>Groups inside collections</strong> — Open a collection, select a set of variants, and bundle them into a named group. The group shows as one expandable row, so a collection full of scaled copies of the same model stays readable. Groups can be renamed, and ungrouping keeps every model in the collection.</li>
-                <li><strong>Filter by collection</strong> — A new Collection dropdown in the sidebar narrows the library to a single collection's models.</li>
-                <li><strong>Collection covers</strong> — Collections without a cover image now show a collage of their members' thumbnails instead of a plain folder icon. A cover you upload yourself still takes priority.</li>
-                <li><strong>Add to a collection while uploading</strong> — The upload dialog can drop everything you just uploaded straight into an existing collection, and the Collections page has a New Collection button for starting an empty one.</li>
-                <li><strong>Add to Collection from a model</strong> — The model details drawer can now create a new collection as well as add to an existing one.</li>
+                <li><strong>Faster large libraries</strong> — The server keeps an index, so the grid pages, filters and sorts without loading every picture first.</li>
+                <li><strong>Pictures stored as files</strong> — New, uploaded and saved models keep their pictures in <code>.munchie_media</code>. Settings → Backup can check, convert and undo.</li>
+                <li><strong>Fuller backups</strong> — Backups include pictures and collections. A restore is checked first and keeps what it replaces.</li>
+                <li><strong>Bulk edit shows progress</strong> — It stays open while it saves, with Cancel, a list of failures and Retry.</li>
+                <li><strong>Fixes</strong> — File names containing <code>#</code> or <code>%</code>, <code>.STL</code> files in Regenerate and Scan, and stricter checks on file and folder paths.</li>
               </ul>
             </div>
 
@@ -1499,6 +1444,9 @@ function AppContent() {
             <AlertDialogTitle>Delete Models</AlertDialogTitle>
             <AlertDialogDescription>
               Are you sure you want to delete {selectedModelIds.length} model{selectedModelIds.length !== 1 ? 's' : ''}? 
+              {selectedModelIds.some(id => !visibleModels.some(model => model.id === id)) && (
+                <> Some of them are not on this page.</>
+              )}
               <br /><br />
               <strong>This action cannot be undone.</strong>
             </AlertDialogDescription>
