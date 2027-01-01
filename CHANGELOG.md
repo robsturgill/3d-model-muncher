@@ -1,3 +1,95 @@
+# [1.0.0](https://github.com/robsturgill/3d-model-muncher/compare/v0.18.0...v1.0.0) (2027-01-01)
+
+
+### Bug Fixes
+
+* **a11y:** announce bulk save progress every tenth instead of through the heading ([29e1d3a](https://github.com/robsturgill/3d-model-muncher/commit/29e1d3a51d6b158eb5c4eaba773be8814cffd995))
+* **a11y:** give the progress bar its value, and name the bulk save one ([275fdc4](https://github.com/robsturgill/3d-model-muncher/commit/275fdc4748f4b218fff3e3b83811cb1d6b7cd1bb))
+* **api:** accept file names with two dots in /api/load-model ([9524f76](https://github.com/robsturgill/3d-model-muncher/commit/9524f7676aa56545e98824aac374bf7e4aa13f7b))
+* **api:** include hidden models in GET /api/models ([6741e6b](https://github.com/robsturgill/3d-model-muncher/commit/6741e6b551dd9e3ab519b7bfd1e48421343e7a0f))
+* **api:** keep chosen pictures when regenerate reads a different set from the file ([5f3c8fb](https://github.com/robsturgill/3d-model-muncher/commit/5f3c8fb119f5da878485ab84ceadcfc4bf02ce39))
+* **api:** keep the chosen picture order when regenerating ([cb1730d](https://github.com/robsturgill/3d-model-muncher/commit/cb1730d9c54d5373aa577a05e86e25e58b7175dc))
+* **api:** keep what the user wrote when regenerating, uploading or saving ([ff5c66e](https://github.com/robsturgill/3d-model-muncher/commit/ff5c66e9152cd9afbfefa4fdb44915af9e835457))
+* **api:** leave the .STL ending out of names taken from the file ([66b6502](https://github.com/robsturgill/3d-model-muncher/commit/66b6502de2aa03624f6f867d9fdb7175075008c2))
+* **api:** regenerate and scan find model files ending in .STL ([dc556ec](https://github.com/robsturgill/3d-model-muncher/commit/dc556ecd1466b60533372fd18af0ccfbb04f51e0))
+* **api:** report a sidecar as orphaned when only the other kind of model remains ([25f5910](https://github.com/robsturgill/3d-model-muncher/commit/25f591045c22ed836e438eeaad2fa2c66558e6bf))
+* **api:** serve only raster pictures from /api/model-thumbnail ([d85b53e](https://github.com/robsturgill/3d-model-muncher/commit/d85b53e420cd1aa08e0afb40220fe9d5da86d455))
+* **api:** serve v2 thumbnails from /api/model-thumbnail ([f537ae8](https://github.com/robsturgill/3d-model-muncher/commit/f537ae8c23c76cc386847fc08df69124f38e15e9))
+* **backup:** restore collections that earlier versions accepted ([6fb83e6](https://github.com/robsturgill/3d-model-muncher/commit/6fb83e6f46312ebbce7c23e37031ccda23b12fa9))
+* **backup:** validate restored collections and keep unmentioned ones ([5f972c2](https://github.com/robsturgill/3d-model-muncher/commit/5f972c2ca16afd54f0fc26e1fb4a085a5ae7d81e))
+* **ci:** tag the Docker image with the version being released ([d0d1abf](https://github.com/robsturgill/3d-model-muncher/commit/d0d1abff34c3aa52246cbdac4b567d71c346ca16))
+* **collections:** compute membership instead of writing it into sidecars ([901acbf](https://github.com/robsturgill/3d-model-muncher/commit/901acbfe93d83dd030e0e6b78b33c0c250db07e5))
+* **collections:** hide members the index has not seen ([a95feee](https://github.com/robsturgill/3d-model-muncher/commit/a95feee99e0b24d39d5a8347923c144c76fd5227))
+* **collections:** keep group ids unique and keep emptied groups ([c87b2aa](https://github.com/robsturgill/3d-model-muncher/commit/c87b2aa76055242d1aa1c38a2efee9152f241ba6))
+* **collections:** never write or clear hidden for collection membership; upgrade only records ([ce3fb22](https://github.com/robsturgill/3d-model-muncher/commit/ce3fb2224f5f9823821080712a520aa0040d31da))
+* **collections:** never write over an unreadable collections.json ([f4bf8e3](https://github.com/robsturgill/3d-model-muncher/commit/f4bf8e3c27f30e1bc16d4f6faa3f0446400851ae))
+* **collections:** validate collection and restore payloads, keep restore all-or-nothing, warn on duplicate ids ([de50159](https://github.com/robsturgill/3d-model-muncher/commit/de501598530ffc8a74efe5e009052c73c541a3c8))
+* **collections:** write the new file before rotating backups, one place for the path ([6b6dc94](https://github.com/robsturgill/3d-model-muncher/commit/6b6dc945bc52e5dd71a5aa7bb4e2e124f18e0cfc))
+* correctness findings from review (delete, undo, ids, dot folders, locking, limits) ([646876a](https://github.com/robsturgill/3d-model-muncher/commit/646876ab97dabc71d1058a64e24c6b45f69db97a))
+* data-safety findings from review (restore, undo, conversion, collections, pictures) ([42c7f3e](https://github.com/robsturgill/3d-model-muncher/commit/42c7f3ef318d911456db1b6ee3a3ff888d46e4c5))
+* **deps:** patch the critical and high advisories in runtime dependencies ([40c948e](https://github.com/robsturgill/3d-model-muncher/commit/40c948eb2960179f2e2881a318cfee47138f5776))
+* **index:** accept numeric names and notice a .stl to .STL rename ([41e1caa](https://github.com/robsturgill/3d-model-muncher/commit/41e1caa5b1d3203f212ebbe64c0f11a5af1ef31c))
+* **index:** keep the cache for .STL files on case-insensitive volumes ([4fd7894](https://github.com/robsturgill/3d-model-muncher/commit/4fd789401e6e778366118cc80f11ec301967d22a))
+* **index:** key the model index by sidecar path ([3ceeb57](https://github.com/robsturgill/3d-model-muncher/commit/3ceeb5714c84070d3b5f4fdba5188acba31b8476))
+* **index:** report damaged sidecars instead of dropping them silently ([9f79bde](https://github.com/robsturgill/3d-model-muncher/commit/9f79bde89d881c1f122270adb20cda70fb9aefee))
+* **media:** name images by content and delete them only when unreferenced ([efe51bf](https://github.com/robsturgill/3d-model-muncher/commit/efe51bf41c80db04dc0d9a6e856e84ab6e18b3a6))
+* **migration:** do not let a deleted model block undoing older conversions ([6159100](https://github.com/robsturgill/3d-model-muncher/commit/61591001c6f2788afc697a1eb40a3bf87b5587f7))
+* **migration:** keep undo and restore from overwriting or losing data ([90e4119](https://github.com/robsturgill/3d-model-muncher/commit/90e41197ae3e8a92e4989cc59c850101008f1111))
+* **models:** remove deleted models from the index and collections ([0e1a1c7](https://github.com/robsturgill/3d-model-muncher/commit/0e1a1c788ca2b9262d3ced3876a175651bd92250))
+* **security:** bound the cost of checking a request path ([bdf1d76](https://github.com/robsturgill/3d-model-muncher/commit/bdf1d769ea374f321f03c54585e9c7eea6c0e69f))
+* **security:** do not write G-code through a linked file ([1cbd592](https://github.com/robsturgill/3d-model-muncher/commit/1cbd5920c1bf723f457dfe7141514a1d77840d77))
+* **security:** encode the download address before using it as a link ([c1ff30e](https://github.com/robsturgill/3d-model-muncher/commit/c1ff30e6b45890f3f5139655475775dedfa12b98))
+* **security:** keep file names out of log format strings ([328162b](https://github.com/robsturgill/3d-model-muncher/commit/328162b9e35b806f65c6c88ad3a97cd94588943b))
+* **security:** keep request paths inside the models folder ([5564763](https://github.com/robsturgill/3d-model-muncher/commit/55647637d82c42b223b6cbfa92121d275639e6b0))
+* **security:** keep serving requests while delete-models checks a long list ([b14bb52](https://github.com/robsturgill/3d-model-muncher/commit/b14bb52cc393a7e7be018adcc1ea23f70a613e49))
+* **security:** keep the remaining file names out of log format strings ([44d5cb5](https://github.com/robsturgill/3d-model-muncher/commit/44d5cb53ee8f98fe8fa4df3ba10eefdafcb8ef07))
+* **security:** trim folder names without a backtracking regex ([c188914](https://github.com/robsturgill/3d-model-muncher/commit/c1889148411ee3e5e1f222e82d1f0a7fffb7d91e))
+* **security:** write only JSON sidecars from save-model ([e12e179](https://github.com/robsturgill/3d-model-muncher/commit/e12e1796aa253ec4c045a928f875becce2e69040))
+* **server:** remove files a killed process left behind at startup ([62e6273](https://github.com/robsturgill/3d-model-muncher/commit/62e627306513ddc7b3de56f2b95da400bdcc2687))
+* **ui:** do not allow editing a model whose full details did not load ([bc55d43](https://github.com/robsturgill/3d-model-muncher/commit/bc55d43a210962db6133cafb3e81afa984921f2f))
+* **ui:** download related files with # or % in their names from the model card ([682244f](https://github.com/robsturgill/3d-model-muncher/commit/682244fc4743cdc6b0976cf001747605de924b90))
+* **ui:** drop models that no longer match the filter after a bulk save ([20b765a](https://github.com/robsturgill/3d-model-muncher/commit/20b765af0e50a615aa5471ea9c61f2ca2dc5b292))
+* **ui:** let the release notes dialog scroll ([89554e9](https://github.com/robsturgill/3d-model-muncher/commit/89554e96477302ef2292b019c9c72b350641aedc))
+* **ui:** list generated images that failed to save and offer a retry ([ee6343e](https://github.com/robsturgill/3d-model-muncher/commit/ee6343e585a02f6866a8d4ff9b954f223a0ffc40))
+* **ui:** make Refresh read the disk again and tidy drawer loading and save errors ([50ca41f](https://github.com/robsturgill/3d-model-muncher/commit/50ca41fc9ed2728562ae9908cb68d1bdcc76cccc))
+* **ui:** open and download model files with # or % in their names ([cc18c40](https://github.com/robsturgill/3d-model-muncher/commit/cc18c4068082805390d4e73d0404babe71f431f5))
+* **ui:** say why regeneration failed and refresh what did regenerate ([a64ea7e](https://github.com/robsturgill/3d-model-muncher/commit/a64ea7ec5c759f082540b1dd40c34f2e14e3db31))
+* **ui:** show bulk edit progress and report saves that failed ([eb6ef4c](https://github.com/robsturgill/3d-model-muncher/commit/eb6ef4cfae95c1d2486d8f12a40872198e8d1803))
+* **ui:** show each failed model's path in the bulk save list ([618c0ab](https://github.com/robsturgill/3d-model-muncher/commit/618c0ab786a4605e3cdc0bdbf2b0da7b7e905139))
+* **ui:** stop showing stale or missing data with the lightweight listing ([93d8f2b](https://github.com/robsturgill/3d-model-muncher/commit/93d8f2ba4481420a30f6da993b2048c31c111470))
+* **ui:** time out a bulk save that is never answered, and abort in-flight saves on Cancel ([b7f7c3e](https://github.com/robsturgill/3d-model-muncher/commit/b7f7c3ea6b1cf016a795b9fa63b305ae4b6f2d5a))
+* **ui:** work out bulk edits as they are saved so progress shows at once ([a362bf5](https://github.com/robsturgill/3d-model-muncher/commit/a362bf5c998efd098b27b94648ee70d59f71e6d7))
+* **upload:** keep the thumbnail parsed from the file ([44444e2](https://github.com/robsturgill/3d-model-muncher/commit/44444e2e9e83831b3b83deba288565b78c2a60f5))
+
+
+### Features
+
+* add image extraction and migration functionality to optimize model metadata ([4f6e1cc](https://github.com/robsturgill/3d-model-muncher/commit/4f6e1cc797ee679cdb1319188e2a834296445ccc))
+* **api:** add the query parameters a paged model list needs ([40b445b](https://github.com/robsturgill/3d-model-muncher/commit/40b445bd547b86be35bed7abd56b4c20012be8b4))
+* **collections:** store collection pictures as files instead of inline data ([47536f3](https://github.com/robsturgill/3d-model-muncher/commit/47536f39a5982cf3ec4cc60dae9dc8e6c21b8255))
+* enhance image extraction and storage for user-uploaded images in ModelDetailsDrawer, deprecating base64 encoding when saving ([7dec47e](https://github.com/robsturgill/3d-model-muncher/commit/7dec47e833ea8ba022d09602ab7f2c483be6a24e))
+* enhance image handling for v2 models by normalizing URLs and deleting orphaned images ([5611bb7](https://github.com/robsturgill/3d-model-muncher/commit/5611bb700ec564b53d90b6cfa5c0075bc3f570b0))
+* implement pagination and metadata fetching for model API endpoints ([8c2ea72](https://github.com/robsturgill/3d-model-muncher/commit/8c2ea722463744e4ff19c3a70915e4240c9bbc64))
+* **index:** add incremental sync and an on-disk cache to the model index ([c9fa8ba](https://github.com/robsturgill/3d-model-muncher/commit/c9fa8ba6fa0bdeace8489c3567b0b360829d7538))
+* **migration:** replace one-click migration with dry run, snapshot, verify and rollback ([a9fe226](https://github.com/robsturgill/3d-model-muncher/commit/a9fe226a5f817e96eeadd078279d07f439805aab))
+* phase1 implement in-memory model index for faster lookups and updates ([26a355a](https://github.com/robsturgill/3d-model-muncher/commit/26a355aec2274c6d1478daf6746d308c01d7d922))
+* **ui:** check, confirm, follow and undo the image migration in Settings ([4949758](https://github.com/robsturgill/3d-model-muncher/commit/4949758cccd707ebce851342cd7f4f850f507f63))
+* **ui:** page the library on the server instead of loading every model ([4de145b](https://github.com/robsturgill/3d-model-muncher/commit/4de145b915450a3db87da46c0249510204985dbe))
+
+
+### Performance Improvements
+
+* **server:** update the index per sidecar instead of rebuilding it ([40dd53c](https://github.com/robsturgill/3d-model-muncher/commit/40dd53cc62b37adfa760e73961936c863e6d8a90))
+
+
+### BREAKING CHANGES
+
+* **ui:** saving or uploading a model now keeps its pictures in the
+.munchie_media folder inside the models directory instead of inside
+munchie.json. Earlier versions cannot show pictures stored this way, so back
+up your models directory before upgrading. GET /api/models no longer returns
+parsedImages or userDefined (use GET /api/load-model?id=).
+
 # [0.18.0](https://github.com/robsturgill/3d-model-muncher/compare/v0.17.0...v0.18.0) (2026-07-29)
 
 
