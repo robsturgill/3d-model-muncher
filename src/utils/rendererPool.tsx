@@ -1,12 +1,10 @@
 import * as React from 'react';
 import { createRoot, Root } from 'react-dom/client';
-import { Canvas, useLoader } from '@react-three/fiber';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader';
-import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader';
+import { Canvas } from '@react-three/fiber';
 import type { Scene } from 'three';
 import { SharedModelScene } from '../components/SharedModelScene';
 import { ConfigManager } from '../utils/configManager';
-import { encodeModelUrl } from './downloadUtils';
+import { releaseModel } from './modelCache';
 
 
 // Shared scene for offscreen capture, matching color and material type from config
@@ -48,6 +46,9 @@ class RendererPoolClass {
     this.container.style.width = '637px';
     this.container.style.height = '637px';
     this.container.setAttribute('aria-hidden', 'true');
+    // Stops ThreeJSManager's cleanup from taking the WebGL context away, which
+    // would make every later capture blank
+    this.container.setAttribute('data-three-active', 'true');
     document.body.appendChild(this.container);
     this.root = createRoot(this.container);
   }
@@ -119,11 +120,7 @@ class RendererPoolClass {
           // A file that failed to load can leave the renderer unusable
           this.destroy();
         }
-        // useLoader caches every parsed model for the life of the page
-        if (modelUrl) {
-          const loader = modelUrl.toLowerCase().endsWith('.stl') ? STLLoader : ThreeMFLoader;
-          useLoader.clear(loader as any, encodeModelUrl(modelUrl));
-        }
+        if (modelUrl) releaseModel(modelUrl);
         resolve(data);
       };
       const timeoutId = setTimeout(() => finish(null), timeout);
