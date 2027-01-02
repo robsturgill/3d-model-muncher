@@ -52,6 +52,14 @@ describe('RendererPool.captureModel', () => {
     expect(canvases.size).toBeLessThanOrEqual(1);
   });
 
+  it('keeps its WebGL context when the 3D viewer closes', async () => {
+    await capture('/models/one.stl');
+    const canvas = document.querySelector('canvas')!;
+
+    // ThreeJSManager's cleanup drops the context of any canvas without this
+    expect(canvas.closest('[data-three-active="true"]')).not.toBeNull();
+  });
+
   it('releases each model from the loader cache', async () => {
     await capture('/models/a folder/part #1.stl');
     await capture('/models/plate.3MF');

@@ -1,5 +1,5 @@
 import { useLoader } from '@react-three/fiber';
-import { useMemo, createElement } from 'react';
+import { useMemo, useEffect, createElement } from 'react';
 // @ts-ignore
 import { ThreeMFLoader } from 'three/examples/jsm/loaders/3MFLoader';
 // @ts-ignore
@@ -75,6 +75,22 @@ export function ModelMesh({ modelUrl, isWireframe, materialType = 'standard', cu
       return group;
     }
   }, [modelData, isSTL, materialType, customColor]);
+
+  // The renderer outlives the model, so what was uploaded for a file is freed
+  // once it is no longer shown. Not on a restyle: the geometry stays on screen,
+  // and disposing it would upload it again on every step of a colour drag.
+  const drawn = useMemo(() => new Set<{ dispose: () => void }>(), [modelData]);
+  useEffect(() => {
+    group.traverse((child: any) => {
+      if (!child.isMesh) return;
+      drawn.add(child.geometry);
+      for (const material of [child.material].flat()) {
+        if (material.map) drawn.add(material.map);
+        drawn.add(material);
+      }
+    });
+  }, [group, drawn]);
+  useEffect(() => () => drawn.forEach(resource => resource.dispose()), [drawn]);
 
   // Recursively set wireframe on all mesh materials if needed
   useMemo(() => {

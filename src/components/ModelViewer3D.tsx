@@ -1,12 +1,10 @@
-import { useRef, useState, Suspense, memo, useMemo, useEffect } from "react";
-import { Canvas } from "@react-three/fiber";
-import '@react-three/fiber';
+import { useRef, useState, memo, useEffect, useLayoutEffect } from "react";
 import { Button } from "./ui/button";
 import { Eye, EyeOff, RotateCw, Palette, ImagePlus } from "lucide-react";
 import { Tooltip, TooltipTrigger, TooltipContent } from "./ui/tooltip";
 import { Skeleton } from "./ui/skeleton";
-import { ThreeJSManager, disposeWebGLContext } from "../utils/threeJSManager";
-import { SharedModelScene } from "./SharedModelScene";
+import { ThreeJSManager } from "../utils/threeJSManager";
+import { ViewerStage } from "../utils/viewerStage";
 
 interface ModelViewer3DProps {
   modelUrl?: string;
@@ -25,29 +23,13 @@ interface ModelViewer3DProps {
 
 
 
-// Use shared scene setup for consistency
-const Scene = memo(({ modelUrl, autoRotate, materialType, customColor, isWireframe, onModelLoaded }: { modelUrl?: string; autoRotate?: boolean; materialType?: 'standard' | 'normal'; customColor?: string; isWireframe?: boolean; onModelLoaded?: () => void }) => {
-  return (
-    <SharedModelScene
-      modelUrl={modelUrl}
-      customColor={customColor}
-      autoRotate={autoRotate}
-      materialType={materialType}
-      isWireframe={isWireframe}
-      onModelLoaded={onModelLoaded}
-    />
-  );
-});
-
-Scene.displayName = "Scene";
-
-
 export const ModelViewer3D = memo(({ modelUrl, modelName = "3D Model", onCapture, customColor: externalCustomColor, defaultMaterialType, onModelLoaded }: ModelViewer3DProps) => {
   const [isWireframe, setIsWireframe] = useState(false);
   const [autoRotate, setAutoRotate] = useState(false);
   const [materialType, setMaterialType] = useState<'standard' | 'normal'>(defaultMaterialType ?? 'standard');
   const [customColor, setCustomColor] = useState<string | undefined>(externalCustomColor);
-  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [host, setHost] = useState<HTMLDivElement | null>(null);
+  const [loadError, setLoadError] = useState<Error | null>(null);
   const colorInputRef = useRef<HTMLInputElement>(null);
   const [isDestroyed, setIsDestroyed] = useState(false);
   const [canvasReady, setCanvasReady] = useState(false);
@@ -141,30 +123,23 @@ export const ModelViewer3D = memo(({ modelUrl, modelName = "3D Model", onCapture
       }
       setIsDestroyed(true);
       setCanvasReady(false);
-      try {
-        if (canvasRef.current) disposeWebGLContext(canvasRef.current);
-      } catch (e) {
-        // ignore
-      }
     };
   }, []);
 
-  // Memoize canvas configuration to prevent recreation
-  const canvasConfig = useMemo(() => ({
-    shadows: true,
-    gl: { 
-      antialias: true, 
-      alpha: true, 
-      // set to true to allow capturing the canvas via toDataURL()
-      preserveDrawingBuffer: true,
-      powerPreference: "high-performance" as const,
-      stencil: false, // Reduce memory usage
-      depth: true,
-    },
-    style: { background: 'transparent' },
-    dpr: Math.min(window.devicePixelRatio, 2), // Cap DPR to prevent performance issues
-    frameloop: "demand" as const, // Only render when needed
-  }), []);
+  // The canvas is shared between openings of the viewer: borrow it while there
+  // is somewhere to put it, and hand it back on the way out
+  useLayoutEffect(() => {
+    if (!host) return;
+    return () => ViewerStage.hide(host);
+  }, [host]);
+
+  useLayoutEffect(() => {
+    if (!host) return;
+    ViewerStage.show(host, { modelUrl, autoRotate, materialType, customColor, isWireframe, onModelLoaded }, setLoadError);
+  }, [host, modelUrl, autoRotate, materialType, customColor, isWireframe, onModelLoaded]);
+
+  // Handed on to the error boundary around the viewer
+  if (loadError) throw loadError;
 
   // Don't render if component is being destroyed, not ready, or not registered
   if (isDestroyed || !canvasReady || !isRegistered) {
@@ -204,21 +179,7 @@ export const ModelViewer3D = memo(({ modelUrl, modelName = "3D Model", onCapture
         className="aspect-square bg-gradient-to-br from-gray-50 to-gray-100 dark:from-gray-900 dark:to-gray-800 rounded-lg overflow-hidden border border-border"
         data-three-active="true"
       >
-        <Suspense 
-          fallback={
-            <div className="w-full h-full flex items-center justify-center">
-              <Skeleton className="w-full h-full" />
-            </div>
-          }
-        >
-          <Canvas
-            key={`canvas-${instanceId.current}`}
-            ref={canvasRef}
-            {...canvasConfig}
-          >
-            <Scene modelUrl={modelUrl} autoRotate={autoRotate} materialType={materialType} customColor={customColor} isWireframe={isWireframe} onModelLoaded={onModelLoaded} />
-          </Canvas>
-        </Suspense>
+        <div ref={setHost} className="w-full h-full" />
       </div>
 
       {/* Controls */}
@@ -278,7 +239,7 @@ export const ModelViewer3D = memo(({ modelUrl, modelName = "3D Model", onCapture
               size="sm"
               onClick={() => {
                 try {
-                  const canvas = canvasRef.current as HTMLCanvasElement | null;
+                  const canvas = ViewerStage.canvas;
                   if (!canvas) return;
                   const data = canvas.toDataURL('image/png');
                   if (onCapture) onCapture(data);

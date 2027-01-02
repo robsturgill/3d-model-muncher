@@ -73,10 +73,12 @@ class ThreeJSManagerClass {
       const canvases = document.querySelectorAll('canvas');
       canvases.forEach(canvas => {
         try {
+          // Asking a canvas in use for a context logs an error in three.js
+          if (canvas.closest('[data-three-active="true"]')) return;
           const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
           if (gl) {
             const extension = gl.getExtension('WEBGL_lose_context');
-            if (extension && !canvas.closest('[data-three-active="true"]')) {
+            if (extension) {
               extension.loseContext();
             }
           }
