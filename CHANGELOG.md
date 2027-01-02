@@ -1,3 +1,10 @@
+## [1.0.1](https://github.com/robsturgill/3d-model-muncher/compare/v1.0.0...v1.0.1) (2027-01-02)
+
+
+### Bug Fixes
+
+* **previews:** stop bulk image generation holding every model in memory ([c016730](https://github.com/robsturgill/3d-model-muncher/commit/c0167307cae51cb19ae5ee5bf03f8f584bbe5c59)), closes [#46](https://github.com/robsturgill/3d-model-muncher/issues/46)
+
 # [1.0.0](https://github.com/robsturgill/3d-model-muncher/compare/v0.18.0...v1.0.0) (2027-01-01)
 
 
